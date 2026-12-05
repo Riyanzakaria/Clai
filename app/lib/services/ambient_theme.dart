@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../core/tokens.dart';
 import 'cover_accent.dart';
+import 'local_files.dart';
 
 /// Mesin tema "Sampul Hidup" (DS v4.0 §5, Workstream E F3) — MURNI &
 /// teruji unit. Doktrin dua lapis: sinyal = putih tinta (DS v5.0;
@@ -356,7 +357,44 @@ bool visualizerNeeded({
 }) =>
     normalizationOn || breathWanted || waveformWanted;
 
+/// Suara konsumen NORMALISASI pada gerbang Visualizer (Ronde 8103,
+/// C2): sejak normalisasi trek katalog memakai metadata sumber,
+/// pengukuran RMS — satu-satunya alasan normalisasi menyentuh
+/// Visualizer — hanya berjalan untuk BERKAS LOKAL. Predikat murni:
+/// saklar nyala DAN trek yang berbunyi saat ini ber-provider lokal.
+/// Nilai inilah yang diteruskan pemanggil sebagai argumen
+/// `normalizationOn` ke [visualizerNeeded]; konsumen napas &
+/// waveform tidak berubah.
+bool normalizationWantsVisualizer({
+  required bool normalizationOn,
+  required String? currentProviderId,
+}) =>
+    normalizationOn && currentProviderId == LocalFilesService.providerId;
+
 /// Penjaga kesehatan Visualizer (Ronde 8050) — predikat murni untuk
+/// Usia detak RMS sesi pemain AKTIF (Ronde 8105, A-P1 — murni).
+///
+/// Bukti bedah 8105 (A-K1): detak penjaga dulu GLOBAL — satu
+/// `_lastRmsAt` untuk semua sesi, jadi RMS sesi diam (preload/idle)
+/// bisa menyegarkan detak sementara sesi yang BERBUNYI sudah mati.
+/// Kini detak dicatat PER SESI ([bySession]); penjaga menilai usia
+/// detak sesi AKTIF saja. Bila sesi aktif tak dikenal (null — pemain
+/// belum pernah berbunyi) atau belum pernah berdetak, pakai
+/// [fallbackLastRmsAt] (detak terakhir dari sesi mana pun; null bila
+/// belum pernah ada detak sama sekali — penjaga lalu menganggap rantai
+/// mati, sama seperti perilaku lama).
+int? rmsHeartbeatAgeMs({
+  required Map<int, DateTime> bySession,
+  required int? activeSessionId,
+  required DateTime? fallbackLastRmsAt,
+  required DateTime now,
+}) {
+  final at = activeSessionId != null ? bySession[activeSessionId] : null;
+  final effective = at ?? fallbackLastRmsAt;
+  if (effective == null) return null;
+  return now.difference(effective).inMilliseconds;
+}
+
 /// keputusan "tegaskan ulang Visualizer sekarang": gerbang konsumen
 /// menyatakan Visualizer DIBUTUHKAN dan pemain sedang BERBUNYI,
 /// tetapi aliran RMS sudah diam lebih lama dari [silenceMs] (atau

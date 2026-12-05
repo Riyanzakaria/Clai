@@ -5,6 +5,7 @@ import '../app.dart';
 import '../core/clai_icons.dart';
 import '../core/tokens.dart';
 import '../domain/models.dart';
+import '../player/silence_plan.dart';
 import '../services/ambient_controller.dart';
 import '../services/ambient_theme.dart';
 import '../services/observability.dart';
@@ -527,6 +528,20 @@ List<SettingsSearchEntry> settingsSearchIndex(BuildContext context) {
       locPlayback,
       (_) => const _PlaybackPage(),
     ),
+    e(
+      ClaiIcons.musicNote,
+      'Potong hening',
+      locPlayback,
+      (_) => const _PlaybackPage(),
+      'silence hening senyap potong',
+    ),
+    e(
+      ClaiIcons.gauge,
+      'Kepekaan potong',
+      locPlayback,
+      (_) => const _PlaybackPage(),
+      'silence sensitivity kepekaan hening',
+    ),
     // ---- Audio
     e(
       ClaiIcons.musicNote,
@@ -998,6 +1013,8 @@ class _PlaybackPageState extends ConsumerState<_PlaybackPage> {
   double _xfSecs = 6;
   bool _dataSaver = false;
   String _focusBehavior = 'duck';
+  bool _silenceOn = true;
+  String _silenceSens = 'medium';
 
   @override
   void initState() {
@@ -1016,6 +1033,8 @@ class _PlaybackPageState extends ConsumerState<_PlaybackPage> {
     final x = await db.pref<double>('playback.crossfadeSecs');
     final ds = await db.pref<bool>('playback.dataSaver');
     final fb = await db.pref<String>('playback.focusBehavior');
+    final silOn = await db.pref<bool>('silence.enabled');
+    final silSens = await db.pref<String>('silence.sensitivity');
     if (mounted) {
       setState(() {
         if (q != null) {
@@ -1033,6 +1052,8 @@ class _PlaybackPageState extends ConsumerState<_PlaybackPage> {
         if (x != null) _xfSecs = x.clamp(1, 12);
         if (ds != null) _dataSaver = ds;
         if (fb != null) _focusBehavior = fb;
+        if (silOn != null) _silenceOn = silOn;
+        if (silSens != null) _silenceSens = silSens;
       });
     }
   }
@@ -1197,6 +1218,39 @@ class _PlaybackPageState extends ConsumerState<_PlaybackPage> {
             onChanged: (v) => setState(() => _xfSecs = v),
             onChangeEnd: (v) async => handler.setCrossfadeSecs(v),
           ),
+      ]),
+      // Ronde C4: Potong Hening — pola baris Bab 14, tanpa teks
+      // penjelasan di bawah kendali.
+      settingsSection('Potong hening', [
+        SwitchListTile(
+          minTileHeight: 68,
+          secondary: rowLeadIcon(ClaiIcons.musicNote, size: 40, iconSize: 24),
+          title: Text(maxLines: 1, overflow: TextOverflow.ellipsis, 'Potong hening', style: _panelTitleStyle),
+          value: _silenceOn,
+          onChanged: (v) async {
+            setState(() => _silenceOn = v);
+            await handler.setSilenceEnabled(v);
+          },
+        ),
+        DropdownTile<String>(
+          flush: true,
+          title: 'Kepekaan potong',
+          leading: rowLeadIcon(ClaiIcons.gauge, size: 40, iconSize: 24),
+          value: _silenceSens,
+          items: const [
+            DropdownMenuItem(value: 'low', child: Text('Rendah')),
+            DropdownMenuItem(value: 'medium', child: Text('Sedang')),
+            DropdownMenuItem(value: 'high', child: Text('Tinggi')),
+          ],
+          onChanged: (v) async {
+            if (v == null) return;
+            setState(() => _silenceSens = v);
+            await handler.setSilenceSensitivity(
+              SilenceSensitivity.values.asNameMap()[v] ??
+                  SilenceSensitivity.medium,
+            );
+          },
+        ),
       ]),
     ]);
   }

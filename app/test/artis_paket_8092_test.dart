@@ -62,8 +62,8 @@ void main() {
 
       final db = AppDb();
       final d = await db.openAt(path);
-      expect(await d.getVersion(), 9);
-      expect(AppDb.schemaVersion, 9);
+      expect(await d.getVersion(), 14);
+      expect(AppDb.schemaVersion, 14);
       final cols = await d.rawQuery('PRAGMA table_info(tracks)');
       expect(cols.map((c) => c['name']), contains('artist_ids'));
       final lama = await db.trackByKey(const TrackKey('ytmusic', 'lama1'));

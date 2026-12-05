@@ -11,16 +11,41 @@ import 'resolving_audio_source.dart';
 /// tetapi ExoPlayer gagal memuat dengan PlayerException(0, "Source error") BAIK lewat
 /// setUrl polos (C) maupun jalur proxy aplikasi (D) — dan pesan Dart-nya tidak memuat
 /// sebab natif. Karena konfigurasi muat yang belum teruji masih ada, pemuatan kini
-/// menaiki TANGGA tiga anak, per trek, maju saat setAudioSource gagal:
+/// menaiki TANGGA tiga anak, per trek, maju saat setAudioSource gagal.
 ///
-///   Anak 1 — AudioSource.uri ADAPTIF + header (UA pasangan klien ANDROID yang dipakai
-///            resolusi + Referer music.youtube.com). C v4.1 menguji setUrl TANPA header;
-///            googlevideo diketahui menolak/melayani berbeda menurut pasangan UA-URL.
-///   Anak 2 — AudioSource.uri MUXED itag 18 + header sama. Format progresif ini terbukti
-///            (probe PC dart:io, putaran v4.1) menerima pola Range TERBUKA ExoPlayer
-///            (GET penuh 200, range terbuka 206, start>0 206) — pola yang ditolak 403
-///            oleh URL audio adaptif.
-///   Anak 3 — ResolvingAudioSource (proxy terbatas v4.1 + cadangan muxed lengket).
+/// Ronde 8099 — PROMOSI PROXY (opsi (2) bedah adaptif; keputusan
+/// pemilik 28 Nov 2026; rancangan terkunci di
+/// builds/bukti-ronde-8099/RANCANG-8099.md). Urutan anak sejak ronde
+/// ini (nomor anak = urutan prioritas percobaan; konstanta dinomori
+/// ulang agar nomor yang tampil di log Diagnosis jujur):
+///
+///   Anak 1 — ResolvingAudioSource (PROXY ADAPTIF): resolusi adaptif
+///            malas; ambilan selalu terbatas ≤1 MiB; 403/429 dicoba
+///            ulang ≤3× per jendela sebelum vonis; penolakan utama
+///            beralih lengket ke cadangan muxed di dalam sumber yang
+///            sama. Inilah satu-satunya anak yang dirancang tahan
+///            penolakan transien — kelas kegagalan yang terbukti
+///            tersisa dari bedah (jendela HTTP 403 tepi yang bertahan
+///            lebih lama dari satu resolusi segar, log HP 28 Nov
+///            12:20–12:21) — jadi ia kini menjadi percobaan adaptif
+///            PERTAMA, bukan jaring terakhir.
+///   Anak 2 — AudioSource.uri ADAPTIF + header (UA pasangan penerbit
+///            URL + Referer music.youtube.com): angkutan kedua untuk
+///            format adaptif yang sama. Karena laporan penolakan anak
+///            proxy membuang cache trek & menandai sesi basi sebelum
+///            anak ini dibangun, resolusinya adalah resolusi SEGAR —
+///            manfaat khas coba-ulang 8098 sampai ke trek kepala
+///            lewat anak ini (lihat catatan coba-ulang di [run]).
+///   Anak 3 — AudioSource.uri MUXED itag 18 + header sama: penurunan
+///            FORMAT terakhir. Format progresif ini terbukti (probe
+///            PC dart:io, putaran v4.1) menerima pola Range TERBUKA
+///            ExoPlayer (GET penuh 200, range terbuka 206, start>0
+///            206).
+///
+/// (Urutan v4.2–8098 adalah URI adaptif → URI muxed → proxy; bedah
+/// adaptif §3d membuktikan proxy hampir tidak pernah menjadi yang
+/// berbunyi dalam urutan itu, karena URI muxed selalu menang lebih
+/// dulu sesudah anak adaptif URI gugur.)
 ///
 /// Anak yang pertama berhasil menjadi PEMENANG LENGKET sesi: trek berikutnya mulai dari
 /// anak itu (urutan percobaan = rotasi mulai dari pemenang, ketiga anak tetap dicoba
@@ -44,10 +69,22 @@ import 'resolving_audio_source.dart';
 /// murni digerakkan peristiwa run(), dan yang menyembuhkan 403 adalah
 /// resolusi yang dicoba lagi (sesi minter disegarkan resolver pada resolusi
 /// pertama sesudah ditandai basi), bukan waktu yang berlalu.
+///
+/// Ronde 8099: "anak adaptif" untuk seluruh pembukuan masa percobaan
+/// di atas kini adalah [rungAdaptiveProxy] — percobaan adaptif
+/// pertama & target pulih. Anak adaptif URI adalah angkutan adaptif
+/// kedua: kemenangan di sana memulihkan FORMAT, tetapi masa
+/// percobaan hanya dianggap pulih bila anak utama yang menang
+/// (pertanyaan masa percobaan adalah kesehatan angkutan utama).
 class LoadLadder {
-  static const int rungAdaptiveUri = 0;
-  static const int rungMuxedUri = 1;
-  static const int rungProxy = 2;
+  /// Anak 1 (Ronde 8099): proxy adaptif — percobaan adaptif pertama.
+  static const int rungAdaptiveProxy = 0;
+
+  /// Anak 2: URI adaptif + header — angkutan kedua format adaptif.
+  static const int rungAdaptiveUri = 1;
+
+  /// Anak 3: URI muxed itag 18 + header — penurunan format terakhir.
+  static const int rungMuxedUri = 2;
   static const int rungCount = 3;
 
   /// Kemenangan beruntun di anak ter-demosi yang memicu masa percobaan
@@ -72,9 +109,9 @@ class LoadLadder {
       };
 
   static String rungLabel(int rung) => switch (rung) {
+        rungAdaptiveProxy => 'proxy adaptif (ResolvingAudioSource)',
         rungAdaptiveUri => 'URI adaptif + header',
         rungMuxedUri => 'URI muxed (itag 18) + header',
-        rungProxy => 'proxy ResolvingAudioSource',
         _ => 'anak $rung',
       };
 
@@ -119,7 +156,14 @@ class LoadLadder {
   /// sini — jalurnya mencatat sendiri.
   final void Function(int fromRung)? onRecoveredToAdaptive;
 
-  int _sticky = rungAdaptiveUri;
+  /// Ronde 8097: laporan format SAJIAN anak proxy — diteruskan ke
+  /// setiap [ResolvingAudioSource] yang dibangun tangga ini. Anak
+  /// proxy menentukan formatnya saat menyajikan byte, bukan saat
+  /// dibangun; laporan ini adalah kebenaran saji yang dipakai
+  /// penanda kualitas untuk mengikat label ke anak yang berbunyi.
+  final void Function(Track track, StreamInfo info)? onProxyServing;
+
+  int _sticky = rungAdaptiveProxy;
 
   /// Ronde 8093: kemenangan beruntun di pemenang lengket ter-demosi sejak
   /// demosi / masa percobaan gagal terakhir.
@@ -141,6 +185,7 @@ class LoadLadder {
     this.onDemoted,
     this.onProbe,
     this.onRecoveredToAdaptive,
+    this.onProxyServing,
   });
 
   /// Anak tangga pemenang sesi saat ini — titik mulai setiap pemuatan berikutnya.
@@ -157,13 +202,16 @@ class LoadLadder {
   bool get lastRunRecoveredToAdaptive => _lastRunRecoveredToAdaptive;
 
   /// Majukan pemenang lengket satu anak (dipakai jalur galat putar per trek).
+  /// Ronde 8099: kenaikan bergerak searah prioritas baru (proxy →
+  /// adaptif URI → muxed → proxy).
   int advance() {
     _sticky = (_sticky + 1) % rungCount;
     // Ronde 8093: pindah anak = hitungan masa percobaan mulai dari anak
     // baru; kembali penuh ke adaptif = keadaan percobaan bersih. Ambang
     // berjalan TIDAK direset oleh perpindahan antar anak bukan-adaptif —
     // backoff yang sudah berjalan tidak hilang karena demosi bertambah.
-    if (_sticky == rungAdaptiveUri) {
+    // (Ronde 8099: "adaptif" di sini = anak utama rungAdaptiveProxy.)
+    if (_sticky == rungAdaptiveProxy) {
       _resetProbe();
     } else {
       _probeWins = 0;
@@ -175,8 +223,9 @@ class LoadLadder {
   /// saat resolver DIRECT terbukti pulih sesudah penolakan — tanpa ini,
   /// SATU 403 transien saat muat mendemosi jalur adaptif untuk seluruh
   /// sesi proses, padahal resolver sudah sehat lagi.
+  /// (Ronde 8099: anak adaptif tujuan = rungAdaptiveProxy.)
   void resetSticky() {
-    _sticky = rungAdaptiveUri;
+    _sticky = rungAdaptiveProxy;
     _resetProbe();
   }
 
@@ -194,9 +243,15 @@ class LoadLadder {
 
   /// Bookkeeping kelengketan sesudah satu kemenangan [run] di anak [to]
   /// (pemenang sebelumnya [from]); [probing] = run ini masa percobaan.
+  /// Ronde 8099: anak yang dibandingkan sebagai "adaptif" adalah
+  /// [rungAdaptiveProxy]. Kemenangan masa percobaan di anak adaptif
+  /// URI (angkutan kedua) jatuh ke cabang [probing] di bawah —
+  /// format pulih, tetapi masa percobaan belum dianggap pulih
+  /// (angkanya: hitungan reset + ambang ganda), persis perlakuan
+  /// lama atas kemenangan bukan-adaptif-utama pada run percobaan.
   void _afterWin(int from, int to, {required bool probing}) {
-    if (to == rungAdaptiveUri) {
-      if (from != rungAdaptiveUri) {
+    if (to == rungAdaptiveProxy) {
+      if (from != rungAdaptiveProxy) {
         _lastRunRecoveredToAdaptive = true;
         onRecoveredToAdaptive?.call(from);
       }
@@ -204,15 +259,15 @@ class LoadLadder {
       return;
     }
     if (probing) {
-      // Masa percobaan gugur di anak adaptif dan anak cadangan yang
+      // Masa percobaan gugur di anak adaptif utama dan anak lain yang
       // menang: kembali ter-demosi dengan backoff berganda, tanpa loop.
       _failProbe();
       return;
     }
     if (to != from) {
-      // Pindah anak bukan-adaptif: hitungan mulai dari anak baru.
+      // Pindah anak bukan-adaptif-utama: hitungan mulai dari anak baru.
       _probeWins = 0;
-      if (from == rungAdaptiveUri) onDemoted?.call(to);
+      if (from == rungAdaptiveProxy) onDemoted?.call(to);
       return;
     }
     // Menang lagi di pemenang lengket ter-demosi yang sama.
@@ -230,27 +285,59 @@ class LoadLadder {
   /// tanpa memanggil [onRungFailed]. (Sebelumnya pembangunan yang kalah
   /// tetap membakar resolusi muxed + anak proxy sebelum mati, memperpanjang
   /// antrean di belakang ketukan terbaru.)
+  ///
+  /// [prepareAdaptiveRetry] (Ronde 8098, butir 3 bedah adaptif): penyiap
+  /// SATU coba-ulang anak adaptif dengan resolusi segar. Dipanggil saat
+  /// percobaan anak adaptif gugur (bukan galat BATAL), paling banyak
+  /// SATU kali per run; mengembalikan true berarti tangga mencoba anak
+  /// adaptif SEKALI lagi sebelum maju ke anak berikutnya — penyiap
+  /// bertanggung jawab membuang cache trek yang dibangun (agar
+  /// percobaan kedua sungguh memakai resolusi baru, bukan URL yang
+  /// sama) dan mencatat peristiwanya. Anak adaptif hanya dinyatakan
+  /// gugur — dan [onRungFailed] hanya dipanggil, dengan galat TERAKHIR
+  /// — sesudah coba-ulang ikut gugur; penghitungan demosi & masa
+  /// percobaan 8093 berjalan persis seperti tanpa coba-ulang.
+  /// Galat BATAL pada coba-ulang juga dilempar ulang seketika.
+  /// Penyiap yang melempar dianggap menolak (tangga lanjut biasa).
+  ///
+  /// Ronde 8099: coba-ulang ini SENGAJA tetap terikat pada anak
+  /// adaptif URI ([rungAdaptiveUri]), BUKAN anak utama baru
+  /// ([rungAdaptiveProxy]). Anak proxy sudah menginternalisasi kelas
+  /// coba-ulang yang sama di dalam sumbernya (403/429 ≤3× per
+  /// jendela + fallback internal); coba-ulang tingkat tangga di
+  /// atasnya akan menjalankan ulang seluruh tumpukan itu — penumpukan
+  /// coba-ulang yang dilarang rancangan ronde ini
+  /// (builds/bukti-ronde-8099/RANCANG-8099.md §3, termasuk anggaran
+  /// permintaan worst-case per pembangunan di sana).
   Future<int> run({
     required Future<void> Function(int rung) attempt,
     void Function(int rung, Object error, StackTrace stackTrace)? onRungFailed,
     bool Function(Object error)? isAbortError,
+    Future<bool> Function(Object error, StackTrace stackTrace)?
+        prepareAdaptiveRetry,
   }) async {
     _lastRunRecoveredToAdaptive = false;
     // Ronde 8093: masa percobaan — tangga ter-demosi yang sudah menang
     // _probeThreshold kali beruntun di anak lengketnya mencoba anak
     // adaptif SEKALI di depan pada pemuatan ini; anak-anak lain menyusul
     // dalam rotasi pemenang seperti biasa.
+    // (Ronde 8099: anak adaptif yang dicoba di depan = rungAdaptiveProxy.)
     final probing =
-        _sticky != rungAdaptiveUri && _probeWins >= _probeThreshold;
+        _sticky != rungAdaptiveProxy && _probeWins >= _probeThreshold;
     final order = probing
         ? [
-            rungAdaptiveUri,
-            ...orderForAttempt().where((r) => r != rungAdaptiveUri),
+            rungAdaptiveProxy,
+            ...orderForAttempt().where((r) => r != rungAdaptiveProxy),
           ]
         : orderForAttempt();
     if (probing) onProbe?.call(_sticky, _probeWins);
     Object? lastError;
     StackTrace? lastStack;
+    // Ronde 8098: coba-ulang adaptif segar hanya SATU kali per run.
+    // Ronde 8099: terikat pada anak adaptif URI (rungAdaptiveUri) di
+    // posisi mana pun ia muncul dalam urutan percobaan — anak proxy
+    // tidak diberi coba-ulang tingkat tangga (lihat dok run di atas).
+    var adaptiveRetryUsed = false;
     for (final rung in order) {
       try {
         await attempt(rung);
@@ -264,6 +351,43 @@ class LoadLadder {
           // percobaan TIDAK terhitung gagal — ia tetap bersenjata untuk
           // pemuatan berikutnya yang sungguh berjalan.
           Error.throwWithStackTrace(e, st);
+        }
+        // Ronde 8098: sebelum anak adaptif dinyatakan gugur, beri
+        // penyiap kesempatan menyiapkan SATU coba-ulang resolusi
+        // segar (kelas kegagalannya transien menurut bedah adaptif:
+        // mengelompok menurut waktu, bukan menurut trek/URL).
+        if (rung == rungAdaptiveUri &&
+            prepareAdaptiveRetry != null &&
+            !adaptiveRetryUsed) {
+          adaptiveRetryUsed = true;
+          var prepared = false;
+          try {
+            prepared = await prepareAdaptiveRetry(e, st);
+          } catch (_) {
+            // Penyiap yang gagal menyiapkan bukan kegagalan anak:
+            // tangga melanjutkan alur gugur biasa dengan galat asal.
+            prepared = false;
+          }
+          if (prepared) {
+            try {
+              await attempt(rung);
+              final from = _sticky;
+              _sticky = rung;
+              _afterWin(from, rung, probing: probing);
+              return rung;
+            } catch (e2, st2) {
+              if (isAbortError?.call(e2) ?? false) {
+                Error.throwWithStackTrace(e2, st2);
+              }
+              // Coba-ulang ikut gugur: anak adaptif BARU dinyatakan
+              // gugur sekarang, dengan galat coba-ulang sebagai
+              // galat anaknya; tangga maju seperti biasa.
+              lastError = e2;
+              lastStack = st2;
+              onRungFailed?.call(rung, e2, st2);
+              continue;
+            }
+          }
         }
         lastError = e;
         lastStack = st;
@@ -289,23 +413,38 @@ class LoadLadder {
   /// pekerjaan pembangunan yang sudah dikalahkan bisa dibuang dari antrean
   /// resolusi sebelum dieksekusi. Anak proxy TIDAK menerimanya: resolusinya
   /// malas (saat byte benar-benar diambil trek itu sedang dimainkan).
+  /// [onChildFormat] (Ronde 8097): laporan format anak yang dibangun
+  /// — dipanggil TEPAT SEKALI pada setiap jalan kembali yang berhasil:
+  /// info resolusi untuk anak URI adaptif/muxed; null untuk anak
+  /// proxy (formatnya ditentukan saat menyajikan, dilaporkan lewat
+  /// [onProxyServing]) dan untuk anak berkas/lokal (bukan aliran).
+  /// Jalan yang MELEMPAR (anak ketat gugur) tidak melaporkan —
+  /// percobaan itu mati dan catatannya tidak boleh hidup. Pemanggil
+  /// (handler) mengumpulkan laporan per percobaan dan hanya mengomit
+  /// milik percobaan yang MENANG ke buku format pemenang.
   Future<AudioSource> childFor(Track t, int rung,
-      {bool strict = false, bool Function()? stillWanted}) async {
+      {bool strict = false,
+      bool Function()? stillWanted,
+      void Function(StreamInfo? info)? onChildFormat}) async {
     final downloaded = localFileFor?.call(t);
     if (downloaded != null) {
+      onChildFormat?.call(null);
       return AudioSource.uri(Uri.file(downloaded), tag: tagFor(t));
     }
     if (isLocal(t)) {
+      onChildFormat?.call(null);
       return AudioSource.uri(Uri.parse(t.playableRef), tag: tagFor(t));
     }
     switch (rung) {
       case rungAdaptiveUri:
         try {
           final info = await resolveAdaptive(t, stillWanted: stillWanted);
+          onChildFormat?.call(info);
           return AudioSource.uri(Uri.parse(info.url),
               headers: headersFor(info), tag: tagFor(t));
         } catch (e) {
           if (strict) rethrow;
+          onChildFormat?.call(null);
           return _proxyChild(t);
         }
       case rungMuxedUri:
@@ -317,6 +456,7 @@ class LoadLadder {
           muxError = e;
         }
         if (info != null) {
+          onChildFormat?.call(info);
           return AudioSource.uri(Uri.parse(info.url),
               headers: headersFor(info), tag: tagFor(t));
         }
@@ -324,8 +464,11 @@ class LoadLadder {
           throw StateError('aliran muxed tidak tersedia untuk "${t.title}"'
               '${muxError != null ? ': $muxError' : ''}');
         }
+        onChildFormat?.call(null);
         return _proxyChild(t);
-      default: // rungProxy
+      default: // rungAdaptiveProxy — anak proxy tidak pernah melempar
+        // saat bangun (resolusinya malas); kegagalannya muncul saat muat.
+        onChildFormat?.call(null);
         return _proxyChild(t);
     }
   }
@@ -337,5 +480,8 @@ class LoadLadder {
         tag: tagFor(t),
         onPrimaryRejected:
             onAdaptiveRejected == null ? null : () => onAdaptiveRejected!(t),
+        onServingFormat: onProxyServing == null
+            ? null
+            : (info) => onProxyServing!(t, info),
       );
 }

@@ -176,7 +176,11 @@ void main() {
 
     test('handler: log vis-gagal-mulai didedupe per sesi+alasan', () {
       expect(handler.contains('_lastVisFailKey'), isTrue);
-      final now = bodyBetween(handler, 'Future<void> _syncVisualizerNow',
+      // Ronde 8105 (A-P2/A-P3): _syncVisualizerNow kini mengembalikan
+      // VisSyncResult (hasil per sesi untuk log penjaga) — penanda
+      // awal mengikuti tanda tangan baru; perilaku dedupe yang
+      // dikunci di sini TIDAK berubah.
+      final now = bodyBetween(handler, 'Future<VisSyncResult> _syncVisualizerNow',
           'Future<void> reassertVisualizer()');
       expect(now.contains('failKey != _lastVisFailKey'), isTrue);
     });

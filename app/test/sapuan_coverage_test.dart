@@ -155,7 +155,9 @@ void main() {
     test('label anak tangga lengkap', () {
       expect(LoadLadder.rungLabel(LoadLadder.rungAdaptiveUri), contains('adaptif'));
       expect(LoadLadder.rungLabel(LoadLadder.rungMuxedUri), contains('muxed'));
-      expect(LoadLadder.rungLabel(LoadLadder.rungProxy), contains('proxy'));
+      // Ronde 8099: rungProxy → rungAdaptiveProxy (label kini
+      // 'proxy adaptif (ResolvingAudioSource)').
+      expect(LoadLadder.rungLabel(LoadLadder.rungAdaptiveProxy), contains('proxy'));
       expect(LoadLadder.rungLabel(99), contains('99'));
     });
 
@@ -173,14 +175,18 @@ void main() {
     });
 
     test('run: anak kedua menang → lengket di sana; advance memutar', () async {
+      // Ronde 8099 (penyesuaian semantik sah): anak pertama kini proxy
+      // adaptif; "anak kedua menang" dimodelkan dengan anak PERTAMA
+      // yang gugur — pemenangnya anak kedua (adaptif URI), dan
+      // advance() dari sana mendarat di anak ketiga (muxed).
       final l = ladder();
       final won = await l.run(attempt: (rung) async {
-        if (rung == LoadLadder.rungAdaptiveUri) throw StateError('x');
+        if (rung == LoadLadder.rungAdaptiveProxy) throw StateError('x');
       });
-      expect(won, LoadLadder.rungMuxedUri);
-      expect(l.stickyRung, LoadLadder.rungMuxedUri);
-      expect(l.orderForAttempt().first, LoadLadder.rungMuxedUri);
-      expect(l.advance(), LoadLadder.rungProxy);
+      expect(won, LoadLadder.rungAdaptiveUri);
+      expect(l.stickyRung, LoadLadder.rungAdaptiveUri);
+      expect(l.orderForAttempt().first, LoadLadder.rungAdaptiveUri);
+      expect(l.advance(), LoadLadder.rungMuxedUri);
     });
 
     test('childFor: berkas unduhan & trek lokal melewati tangga', () async {
@@ -213,7 +219,7 @@ void main() {
           throwsStateError);
       expect(await l.childFor(t('a'), LoadLadder.rungMuxedUri),
           isA<ResolvingAudioSource>());
-      expect(await l.childFor(t('a'), LoadLadder.rungProxy),
+      expect(await l.childFor(t('a'), LoadLadder.rungAdaptiveProxy),
           isA<ResolvingAudioSource>());
       final l2 = ladder();
       final mux = await l2.childFor(t('a'), LoadLadder.rungMuxedUri);

@@ -13,6 +13,10 @@ analyzer:
   exclude:
     - build/**
     - android/**
+    # Ronde 8098: kode vendor (just_audio bertambalan) tidak dilint —
+    # isinya dijaga identik dengan upstream kecuali tambalan tercatat
+    # di third_party/just_audio/PATCHES.md.
+    - third_party/**
 
 linter:
   # The lint rules applied to this project can be customized in the

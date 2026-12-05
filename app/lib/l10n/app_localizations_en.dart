@@ -44,6 +44,18 @@ class AppLocalizationsEn extends AppLocalizations {
   String get eqCustom => 'Custom';
 
   @override
+  String get eqAutoTitle => 'Auto EQ';
+
+  @override
+  String get eqAutoOff => 'Off';
+
+  @override
+  String get eqAutoCurve => 'On — this track’s curve';
+
+  @override
+  String get eqAutoWaiting => 'On — waiting for track data';
+
+  @override
   String eqBandLabel(Object db, Object freq) {
     return '$freq — $db dB';
   }
@@ -1560,6 +1572,13 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get noticeAutoStop => 'Auto-stopped: 3 songs failed in a row.';
+
+  @override
+  String get noticeTrackNotFound =>
+      'That song wasn\'t found — the list just changed. Tap the song once more.';
+
+  @override
+  String get playerNetworkTrouble => 'Connection trouble — still trying…';
 
   @override
   String noticeTryingOtherPath(Object title) {

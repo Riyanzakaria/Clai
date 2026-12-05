@@ -4,8 +4,11 @@ import 'package:clai/player/resolving_audio_source.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:just_audio/just_audio.dart';
 
-/// Tangga strategi muat (v4.2): urutan maju saat gagal, kelengketan pemenang,
+/// Tangga strategi muat: urutan maju saat gagal, kelengketan pemenang,
 /// kegagalan total setelah ketiga anak — dengan percobaan & resolusi palsu.
+/// Ronde 8099: nomor anak mengikuti urutan prioritas baru (0 = proxy
+/// adaptif, 1 = adaptif URI, 2 = muxed); uji childFor di bawah menyebut
+/// anak dengan konstanta/namanya, bukan nomor lama.
 void main() {
   const track = Track(
       key: TrackKey('ytmusic', 'x'), title: 'Uji', artistNames: 'A', playableRef: 'x');
@@ -93,7 +96,7 @@ void main() {
   });
 
   group('childFor', () {
-    test('anak 0: URI adaptif dengan header pasangan (UA + Referer)', () async {
+    test('anak adaptif URI: URI adaptif dengan header pasangan (UA + Referer)', () async {
       final src = await ladder().childFor(track, LoadLadder.rungAdaptiveUri, strict: true);
       expect(src, isA<UriAudioSource>());
       final uri = src as UriAudioSource;
@@ -102,32 +105,42 @@ void main() {
       expect(uri.headers?['Referer'], 'https://music.youtube.com/');
     });
 
-    test('anak 0 ketat: kegagalan resolusi DILEMPAR (tangga harus tahu)', () async {
+    // Ronde 8099: dua uji berikut dulu memakai literal 0 untuk anak
+    // adaptif URI; nomor 0 kini anak proxy. Konstanta dipakai agar
+    // maksud uji tidak ikut bergeser oleh penomoran ulang.
+    test('anak adaptif URI ketat: kegagalan resolusi DILEMPAR (tangga harus tahu)', () async {
       final l = ladder(adaptive: (t) async => throw StateError('resolusi mati'));
-      await expectLater(l.childFor(track, 0, strict: true), throwsStateError);
+      await expectLater(
+          l.childFor(track, LoadLadder.rungAdaptiveUri, strict: true), throwsStateError);
     });
 
-    test('anak 0 longgar: kegagalan resolusi menurun ke proxy untuk trek itu', () async {
+    test('anak adaptif URI longgar: kegagalan resolusi menurun ke proxy untuk trek itu', () async {
       final l = ladder(adaptive: (t) async => throw StateError('resolusi mati'));
-      final src = await l.childFor(track, 0);
+      final src = await l.childFor(track, LoadLadder.rungAdaptiveUri);
       expect(src, isA<ResolvingAudioSource>());
     });
 
-    test('anak 1: URI muxed dengan header yang sama', () async {
+    test('anak muxed: URI muxed dengan header yang sama', () async {
       final src = await ladder().childFor(track, LoadLadder.rungMuxedUri, strict: true);
       final uri = src as UriAudioSource;
       expect(uri.uri.toString(), 'https://contoh/muxed');
       expect(uri.headers?['User-Agent'], ResolvingAudioSource.playerUserAgent);
     });
 
-    test('anak 1 ketat tanpa muxed → StateError; longgar → proxy', () async {
+    // Ronde 8099: sama seperti di atas — literal 1 dulu anak muxed,
+    // kini anak adaptif URI; konstanta rungMuxedUri yang dimaksud.
+    test('anak muxed ketat tanpa muxed → StateError; longgar → proxy', () async {
       final l = ladder(muxed: (t) async => null);
-      await expectLater(l.childFor(track, 1, strict: true), throwsStateError);
-      expect(await l.childFor(track, 1), isA<ResolvingAudioSource>());
+      await expectLater(
+          l.childFor(track, LoadLadder.rungMuxedUri, strict: true), throwsStateError);
+      expect(await l.childFor(track, LoadLadder.rungMuxedUri), isA<ResolvingAudioSource>());
     });
 
-    test('anak 2: selalu proxy', () async {
-      expect(await ladder().childFor(track, LoadLadder.rungProxy), isA<ResolvingAudioSource>());
+    test('anak proxy adaptif: selalu proxy', () async {
+      // Ronde 8099: rungProxy diganti rungAdaptiveProxy (anak sama,
+      // kini anak pertama).
+      expect(await ladder().childFor(track, LoadLadder.rungAdaptiveProxy),
+          isA<ResolvingAudioSource>());
     });
 
     test('trek lokal melewati tangga di semua anak', () async {

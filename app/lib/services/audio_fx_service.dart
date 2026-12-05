@@ -132,6 +132,22 @@ class AudioFxService {
     }
   }
 
+  /// Ronde 8105 (A-P2): lepas + buat + aktifkan Visualizer sesi ini
+  /// dalam SATU panggilan kanal (atomik di sisi natif) — pengganti
+  /// stop-lalu-start dua panggilan yang celah await-nya membiarkan
+  /// keadaan paruh jalan. Boolean asli dari natif (bukan no-op-true).
+  Future<bool> visRestart(int sessionId) async {
+    try {
+      lastVisError = null;
+      return await _ch.invokeMethod<bool>('visRestart', {'sessionId': sessionId}) ?? false;
+    } on PlatformException catch (e) {
+      lastVisError = e.message ?? e.code;
+      return false;
+    } catch (_) {
+      return false;
+    }
+  }
+
   Future<void> visStop(int sessionId) async {
     try {
       await _ch.invokeMethod<void>('visStop', {'sessionId': sessionId});

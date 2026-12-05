@@ -103,7 +103,7 @@ Future<T> _withRetry<T>(Future<T> Function() op) async {
   }
 }
 
-class YtMusicProvider implements MusicProvider {
+class YtMusicProvider implements MusicProvider, FreshResolution {
   final AppDb db;
   final Dio _dio = Dio(BaseOptions(
     connectTimeout: const Duration(seconds: 5),
@@ -132,8 +132,12 @@ class YtMusicProvider implements MusicProvider {
   /// Pipa putar melaporkan URL DIRECT trek ini ditolak edge: layanan
   /// menandai sesi basi (penolakan ke-1) atau mengecualikan trek
   /// (penolakan ke-2). Lihat [DirectStreamService.markFetchRejected].
-  void noteDirectFetchRejected(TrackKey key) =>
-      directService.markFetchRejected(key);
+  void noteDirectFetchRejected(TrackKey key) {
+    directService.markFetchRejected(key);
+    // BEDAH §b-8: URL yang ditolak edge tidak boleh dilayani lagi dari
+    // slot DB oleh rantai warisan — bersihkan cache DB trek ini juga.
+    unawaited(db.clearStreamCacheFor(key));
+  }
 
   /// Pemanasan malas sesi DIRECT sesudah putar pertama (tak memblokir).
   void prewarmDirect(Track track) {
@@ -536,10 +540,31 @@ class YtMusicProvider implements MusicProvider {
     return info;
   }
 
+  /// Resolusi segar tanpa cache (Ronde 8102; kontrak di
+  /// [FreshResolution.resolveStreamFresh]): DIRECT-1 dipaksa merakit
+  /// URL baru (forceFresh melewati cache memori layanan), rantai
+  /// warisan berjalan TANPA membaca cache DB. Hasil tetap ditulis
+  /// ke cache — penyegaran menggantikan entri mati, bukan
+  /// menonaktifkan cache untuk semua orang.
+  @override
+  Future<StreamInfo> resolveStreamFresh(Track track, StreamQuality quality) async {
+    final direct = await directService.tryResolve(track, quality, forceFresh: true);
+    if (direct != null) {
+      await db.cacheStream(track.key, direct);
+      return direct;
+    }
+    final info = await _resolveLegacyChain(track, quality, skipCacheRead: true);
+    directService.noteLegacyPath();
+    return info;
+  }
+
   /// Rantai resolusi warisan (pra-Tahap 3, tak berubah): cache DB yang
   /// cocok tingkat → rantai klien InnerTube → pengecualian jujur.
-  Future<StreamInfo> _resolveLegacyChain(Track track, StreamQuality quality) async {
-    final cached = await db.cachedStream(track.key);
+  /// [skipCacheRead] (Ronde 8102): jangan layani dari cache DB —
+  /// resolusi segar jalur unduh; hasil tetap di-cache-kan.
+  Future<StreamInfo> _resolveLegacyChain(Track track, StreamQuality quality,
+      {bool skipCacheRead = false}) async {
+    final cached = skipCacheRead ? null : await db.cachedStream(track.key);
     // Cache hanya berlaku bila tingkatnya cocok (streamCacheFitsQuality):
     // entri Normal tidak boleh menyabotase permintaan Rendah hemat data.
     if (cached != null && streamCacheFitsQuality(cached, quality)) return cached;
@@ -1825,8 +1850,19 @@ class YtMusicProvider implements MusicProvider {
   final Map<TrackKey, StreamInfo> _muxedCache = {};
 
   @override
-  Future<StreamInfo?> resolveMuxedFallback(Track track) async {
-    final hit = _muxedCache[track.key];
+  Future<StreamInfo?> resolveMuxedFallback(Track track) =>
+      _resolveMuxedFallback(track);
+
+  /// Varian segar tanpa membaca cache sesi muxed (Ronde 8102;
+  /// kontrak di [FreshResolution.resolveMuxedFallbackFresh]).
+  /// Hasil tetap mengisi cache.
+  @override
+  Future<StreamInfo?> resolveMuxedFallbackFresh(Track track) =>
+      _resolveMuxedFallback(track, skipCacheRead: true);
+
+  Future<StreamInfo?> _resolveMuxedFallback(Track track,
+      {bool skipCacheRead = false}) async {
+    final hit = skipCacheRead ? null : _muxedCache[track.key];
     if (hit != null && hit.expiresAt.isAfter(DateTime.now())) return hit;
     // Hanya dua klien terdepan yang terbukti hidup (probe v4/v4.1).
     for (final client in _streamClients.take(2)) {
@@ -1839,7 +1875,11 @@ class YtMusicProvider implements MusicProvider {
         };
         final res = await _post('player', client, body);
         final s = pickMuxedFallbackFormat(res);
-        if (s != null) { _muxedCache[track.key] = s; return s; }
+        if (s != null) {
+          _muxedCache[track.key] = s;
+          await db.cacheStreamFormat(track.key, s);
+          return s;
+        }
       } catch (_) {
         continue;
       }
@@ -2847,17 +2887,21 @@ extension DirectResolution on YtMusicProvider {
         mime: mime,
         bitrate: looseInt(f['bitrate']),
         contentLength: int.tryParse('${f['contentLength'] ?? ''}'),
+        sampleRate: looseInt(f['audioSampleRate']),
         directUrl: direct,
         cipherS: cs,
         cipherSp: sp,
         cipherBaseUrl: base,
       ));
     }
+    final loud = loudnessFromPlayerResponse(res);
     return DirectResolveData(
       playability: status,
       reason: reason,
       formats: formats,
       expiresInSeconds: looseInt(sd?['expiresInSeconds']) ?? 21600,
+      loudnessDb: loud.loudnessDb,
+      perceptualLoudnessDb: loud.perceptualLoudnessDb,
     );
   }
 }

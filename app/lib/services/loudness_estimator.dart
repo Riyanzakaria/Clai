@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import '../data/app_db.dart';
 import '../domain/models.dart';
 import '../player/audio_handler.dart';
+import '../player/loudness_gain.dart';
 import 'audio_fx_service.dart';
 
 /// Target kenyaringan normalisasi (RMS, dBFS): lagu yang diukur lebih pelan
@@ -16,12 +17,20 @@ double gainFromLoudness(double measuredDb, {double targetDb = kLoudnessTargetDb}
   return gain.clamp(0.25, 4.0);
 }
 
+// Normalisasi dari metadata (Ronde 8103, C2) — matematika murninya
+// tinggal di lib/player/loudness_gain.dart (rumah bersama handler &
+// estimator, tanpa siklus impor). Berkas ini tinggal memakainya
+// untuk gerbang lingkup pengukuran di bawah.
+
 /// Estimator kenyaringan (F2 Batch 2): mengakumulasi sampel RMS Visualizer
 /// per lagu yang sedang berjalan (diatribusikan lewat engine.current saat
 /// sampel tiba), lalu saat lagu berganti menyimpan gain hasil ukur ke
 /// track_gains — gain itu dipakai MULAI putaran berikutnya atas lagu yang
 /// sama (bukan di tengah lagu; perubahan volume tengah lagu terasa glitch).
 /// Sampel di bawah −60 dB diabaikan (hening/jeda bukan data kenyaringan).
+/// Ronde 8103 (C2): lingkupnya menyempit ke BERKAS LOKAL saja — trek
+/// katalog dinormalisasi dari metadata sumber (lihat fungsi-fungsi
+/// metadata di berkas ini), bukan dari pengukuran ini.
 class LoudnessEstimator {
   final AppDb db;
   final ClaiAudioHandler handler;
@@ -57,6 +66,11 @@ class LoudnessEstimator {
     if (rmsDb == null || rmsDb < -60) return;
     final key = handler.engine.current?.key;
     if (key == null) return;
+    // Ronde 8103 (C2): pengukuran RMS HANYA untuk berkas lokal.
+    // Trek katalog dinormalisasi dari metadata sumber; mengakumulasi
+    // RMS-nya ke track_gains adalah akar gain bias lintas-trek
+    // (utang audit T4) dan tidak lagi dibaca siapa pun untuk katalog.
+    if (!loudnessMeasurableFor(key)) return;
     if (_currentKey != null && _currentKey != key) {
       _finalize(_currentKey!).then((_) {}, onError: (_) {});
     }

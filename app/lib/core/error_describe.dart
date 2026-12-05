@@ -54,6 +54,31 @@ String? exoErrorCodeName(int code) => switch (code) {
       _ => null,
     };
 
+/// Segmen sebab NATIF dari pesan PlayerException (Ronde 8098).
+///
+/// Tambalan Clai atas just_audio yang di-vendor
+/// (`third_party/just_audio/PATCHES.md`) menambahkan segmen
+/// `natif: media3=<kode> (<nama>), sebab=<rantai penyebab>` di AKHIR
+/// pesan galat pemain — satu-satunya jalur yang membawa kode media3
+/// (keluarga 2004 ERROR_CODE_IO_*) dan penyebab fisiknya (status HTTP
+/// untuk InvalidResponseCodeException, dsb.) menyeberang ke Dart;
+/// stok upstream hanya mengirim kode keluarga lama + "Source error"
+/// sehingga 42 entri historis tangga-muat-gagal identik dan buta.
+/// Fungsi ini mengekstrak segmen itu apa adanya untuk dicatat sebagai
+/// bidang tersendiri di log insiden. Null bila galat bukan
+/// PlayerException atau pesannya tidak membawa segmen natif (galat
+/// dari jalur non-pemain, atau build tanpa tambalan) — pemanggil
+/// mencatat ketiadaannya secara eksplisit, tidak mengarang sebab.
+String? extractNativeCause(Object e) {
+  if (e is! PlayerException) return null;
+  final msg = e.message;
+  if (msg == null) return null;
+  final i = msg.indexOf('natif: ');
+  if (i < 0) return null;
+  final seg = msg.substring(i).trim();
+  return seg.isEmpty ? null : seg;
+}
+
 /// Uraian galat PEMUTAR yang digali lebih dalam (v4.2, untuk Diagnostik Putar):
 /// PlatformException ditampilkan dengan details MENTAH apa adanya (rantai natif
 /// ExoPlayer yang sempat dikirim platform), PlayerException dengan nama kodenya.

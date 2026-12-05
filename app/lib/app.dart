@@ -938,9 +938,11 @@ class _ClaiAppState extends ConsumerState<ClaiApp> with WidgetsBindingObserver {
     handler.offlineRefillSource = () => dl.downloadedTracks();
     dl.addListener(() {
       handler.downloadedPaths = dl.downloadedPaths;
+      handler.downloadedFormats = dl.downloadedFormats;
     });
     dl.load().then((_) {
       handler.downloadedPaths = dl.downloadedPaths;
+      handler.downloadedFormats = dl.downloadedFormats;
     });
     // F2 Batch 2: Lanjut Besok — kait timer tidur ke handler.
     // D-15 (Sapuan): yang disimpan kini SNAPSHOT ANTREAN PENUH (konteks +
@@ -1044,7 +1046,10 @@ class _ClaiAppState extends ConsumerState<ClaiApp> with WidgetsBindingObserver {
         if (rmsDb == null) return;
         // Detak untuk penjaga kesehatan Visualizer handler (Ronde
         // 8050): peristiwa ini sendiri adalah bukti rantai hidup.
-        handler.noteRmsHeartbeat();
+        // Ronde 8105 (A-P1): detak dicatat PER SESI — penjaga
+        // menilai usia detak sesi yang BERBUNYI, bukan detak global
+        // yang bisa disegarkan sesi diam. evSession diekstrak di
+        // bawah; pemanggilan dipindah ke sana (tetap sebelum feed).
         final playingNow = handler.playbackState.valueOrNull?.playing ?? false;
         amb.feedRms(rmsDb, playing: playingNow);
         // Konsumen ketiga aliran yang sama: waveform ukur Player.
@@ -1057,6 +1062,8 @@ class _ClaiAppState extends ConsumerState<ClaiApp> with WidgetsBindingObserver {
         // umpan (engine) sama dengan kunci yang dimuat pemain itu.
         final evSession = (e['sessionId'] as num?)?.toInt();
         final activeSession = handler.activeAudioSessionId;
+        // Ronde 8105 (A-P1): detak per sesi pemilik peristiwa.
+        handler.noteRmsHeartbeat(evSession);
         ref
             .read(waveformRecorderProvider)
             .noteRmsEvent(
@@ -1066,15 +1073,32 @@ class _ClaiAppState extends ConsumerState<ClaiApp> with WidgetsBindingObserver {
               feedKey: cur?.key,
               soundingKey: handler.soundingKey,
             );
-        if (cur != null) {
+        // Ronde 8104 (X2): umpan perekam HANYA dari sesi pemain yang
+        // sedang berbunyi. Selama crossfade dua sesi Visualizer hidup
+        // bersamaan; tanpa gerbang ini RMS sesi diam (hening) dan sesi
+        // trek masuk tertulis ke ember trek berjalan pada posisi
+        // playhead-nya — waveform nada konstan terbukti bergaris
+        // hening dan ekor fade-out berisi energi intro trek berikutnya
+        // (BANGKU-8104 §2). Sesi tak dikenal (null) tidak diumpankan.
+        // Penghitung noteRmsEvent di atas tetap menghitung SEMUA
+        // peristiwa (instrumen verifikasi perbaikan ini), dan detak
+        // penjaga + napas tidak berubah.
+        if (cur != null && evSession != null && evSession == activeSession) {
           ref
               .read(waveformRecorderProvider)
               .feed(
                 key: cur.key,
                 position: handler.position,
+                // Ronde 8105 (A-P5): cadangan terakhir durasi pemain
+                // berbunyi — bila metadata trek DAN mediaItem belum
+                // tahu durasi (kasus ei168: 7 menit, 0 writes, durasi
+                // "–"), pemainnya sendiri sudah tahu durasi begitu
+                // sumber terpasang. Hanya mode crossfade (pemain
+                // memegang satu sumber); gapless mengembalikan null.
                 duration:
                     cur.duration ??
                     handler.mediaItem.valueOrNull?.duration ??
+                    handler.soundingSingleDuration ??
                     Duration.zero,
                 rmsDb: rmsDb,
                 playing: playingNow,
@@ -1160,9 +1184,23 @@ class _ClaiAppState extends ConsumerState<ClaiApp> with WidgetsBindingObserver {
     handler.mediaItem.listen((_) => syncWaveformVis());
     waveformRecorder.addListener(syncWaveformVis);
     syncWaveformVis();
+    // Ronde 8103 (C2): kait kebutuhan mikrofon konsumen normalisasi —
+    // handler memanggilnya hanya saat saklar normalisasi nyala DAN
+    // trek lokal berbunyi (satu-satunya keadaan di mana normalisasi
+    // masih mengukur lewat Visualizer). Aliran izin yang sama persis
+    // dengan konsumen napas/waveform (sekali per proses, gerbang
+    // app-resumed); trek katalog tidak pernah memicu permintaan ini.
+    handler.onMicForVisualizerWanted = () =>
+        unawaited(ensureMicForVisualizer(true));
     // Unduhan selesai → denyut haptik (U6), lewat kait layanan.
     ref.read(downloadServiceProvider).onDownloadCompleted = (_) {
       ClaiHaptics.downloadDone();
+    };
+    // Ronde C4: unduhan selesai → analisis hening latar untuk trek itu
+    // (pemicu a RANCANG §1). Gagal-aman di dalam layanan analisis.
+    ref.read(downloadServiceProvider).onDownloadFileCommitted =
+        (track, path) {
+      unawaited(handler.silenceAnalyzer.analyzeAndStore(track, path));
     };
     WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) => _pullPendingShare());

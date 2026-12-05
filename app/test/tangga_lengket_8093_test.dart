@@ -10,6 +10,14 @@ import 'package:flutter_test/flutter_test.dart';
 /// perbaikan masa-percobaan (probe): tangga HARUS mencoba anak adaptif
 /// lagi di dalam sesi yang sama, dengan backoff hitungan kemenangan,
 /// tanpa menghajar sumber yang sungguh mati.
+///
+/// Ronde 8099 (penyesuaian semantik SAH, rancangan §2): "anak adaptif"
+/// untuk pembukuan masa percobaan kini adalah anak PROXY adaptif
+/// (rungAdaptiveProxy) — percobaan adaptif pertama & target pulih.
+/// Skenario "adaptif mati" di berkas ini karenanya dimodelkan sebagai
+/// KEDUA angkutan adaptif gugur (proxy + URI): demosi ke muxed memang
+/// baru terjadi bila keduanya gugur di bawah urutan baru. Ambang &
+/// jadwal backoff yang dikunci TIDAK berubah (5/10/20/40).
 void main() {
   StreamInfo info(String url) => StreamInfo(
       url: url,
@@ -23,6 +31,13 @@ void main() {
         isLocal: (t) => false,
       );
 
+  // Ronde 8099: pemalsu "adaptif mati" melempar untuk KEDUA anak
+  // adaptif (proxy & URI); yang dibuktikan dicoba-lagi/dipulihkan
+  // adalah anak utama (proxy adaptif).
+  bool adaptiveRung(int rung) =>
+      rung == LoadLadder.rungAdaptiveProxy ||
+      rung == LoadLadder.rungAdaptiveUri;
+
   test(
       'REPRO kebuntuan: sesudah demosi ke muxed, anak adaptif dicoba lagi '
       'dalam sesi yang sama dan tangga pulih penuh', () async {
@@ -31,12 +46,12 @@ void main() {
     final attempted = <int>[];
     Future<int> load() => l.run(attempt: (rung) async {
           attempted.add(rung);
-          if (rung == LoadLadder.rungAdaptiveUri && adaptiveDown) {
+          if (adaptiveRung(rung) && adaptiveDown) {
             throw StateError('403 jendela');
           }
         });
 
-    // Pemuatan pertama: adaptif gugur (403), muxed menang → demosi.
+    // Pemuatan pertama: kedua anak adaptif gugur (403), muxed menang → demosi.
     expect(await load(), LoadLadder.rungMuxedUri);
     expect(l.stickyRung, LoadLadder.rungMuxedUri);
 
@@ -46,15 +61,15 @@ void main() {
 
     // 30 pemuatan berikutnya: tanpa masa percobaan, anak adaptif TIDAK
     // PERNAH dicoba lagi dan lengket tetap di muxed selamanya (kebuntuan
-    // dossier). Dengan perbaikan: anak adaptif dicoba lagi dan menang.
+    // dossier). Dengan perbaikan: anak adaptif utama dicoba lagi dan menang.
     for (var i = 0; i < 30; i++) {
       await load();
     }
-    expect(attempted, contains(LoadLadder.rungAdaptiveUri),
-        reason: 'anak adaptif tidak pernah dicoba lagi sesudah demosi — '
-            'kebuntuan tangga lengket masih hidup');
-    expect(l.stickyRung, LoadLadder.rungAdaptiveUri,
-        reason: 'tangga tidak pulih ke adaptif di dalam sesi yang sama');
+    expect(attempted, contains(LoadLadder.rungAdaptiveProxy),
+        reason: 'anak adaptif utama tidak pernah dicoba lagi sesudah '
+            'demosi — kebuntuan tangga lengket masih hidup');
+    expect(l.stickyRung, LoadLadder.rungAdaptiveProxy,
+        reason: 'tangga tidak pulih ke adaptif utama di dalam sesi yang sama');
   });
 
   test(
@@ -63,15 +78,20 @@ void main() {
     final l = ladder();
     var adaptiveAttempts = 0;
     Future<int> load() => l.run(attempt: (rung) async {
-          if (rung == LoadLadder.rungAdaptiveUri) {
+          // Ronde 8099: yang dihitung adalah percobaan anak adaptif
+          // UTAMA (proxy); kedua angkutan adaptif sama-sama gugur agar
+          // muxed yang menang (syarat demosi di urutan baru).
+          if (rung == LoadLadder.rungAdaptiveProxy) {
             adaptiveAttempts++;
+          }
+          if (adaptiveRung(rung)) {
             throw StateError('403 jendela');
           }
         });
 
-    // 100 pemuatan: yang pertama mendemosi (1 percobaan adaptif), lalu
-    // masa percobaan pada kemenangan ke-5, 10, 20, 40 (backoff ganda,
-    // batas 40) → total percobaan adaptif sesudah demosi ≤ 4.
+    // 100 pemuatan: yang pertama mendemosi (1 percobaan adaptif utama),
+    // lalu masa percobaan pada kemenangan ke-5, 10, 20, 40 (backoff
+    // ganda, batas 40) → total percobaan adaptif utama sesudah demosi ≤ 4.
     for (var i = 0; i < 100; i++) {
       expect(await load(), LoadLadder.rungMuxedUri);
     }
@@ -90,7 +110,7 @@ void main() {
     final attempted = <int>[];
     Future<int> load() => l.run(attempt: (rung) async {
           attempted.add(rung);
-          if (rung == LoadLadder.rungAdaptiveUri && adaptiveDown) {
+          if (adaptiveRung(rung) && adaptiveDown) {
             throw StateError('403 jendela');
           }
         });
@@ -102,10 +122,11 @@ void main() {
       await load();
     }
     attempted.clear();
-    // Percobaan: adaptif gugur lagi → jatuh ke pemenang (muxed) pada run
-    // yang sama; adaptif dicoba tepat SATU kali, di depan.
+    // Percobaan: adaptif utama gugur lagi → jatuh ke pemenang (muxed)
+    // pada run yang sama; adaptif utama dicoba tepat SATU kali, di depan.
+    // (Ronde 8099: anak yang di depan pada run percobaan = proxy adaptif.)
     expect(await load(), LoadLadder.rungMuxedUri);
-    expect(attempted, [LoadLadder.rungAdaptiveUri, LoadLadder.rungMuxedUri]);
+    expect(attempted, [LoadLadder.rungAdaptiveProxy, LoadLadder.rungMuxedUri]);
     expect(l.stickyRung, LoadLadder.rungMuxedUri);
   });
 
@@ -116,9 +137,13 @@ void main() {
     var adaptiveDown = true;
     var adaptiveAttempts = 0;
     Future<int> load() => l.run(attempt: (rung) async {
-          if (rung == LoadLadder.rungAdaptiveUri) {
+          // Ronde 8099: hitungan & target pulih = anak adaptif utama
+          // (proxy); kedua angkutan adaptif gugur saat adaptiveDown.
+          if (rung == LoadLadder.rungAdaptiveProxy) {
             adaptiveAttempts++;
-            if (adaptiveDown) throw StateError('403 jendela');
+          }
+          if (adaptiveRung(rung) && adaptiveDown) {
+            throw StateError('403 jendela');
           }
         });
 
@@ -142,7 +167,7 @@ void main() {
       await load();
     }
     await load(); // percobaan #4 menang
-    expect(l.stickyRung, LoadLadder.rungAdaptiveUri);
+    expect(l.stickyRung, LoadLadder.rungAdaptiveProxy);
     expect(adaptiveAttempts, 4);
 
     // Demosi KEDUA: masa percobaan harus datang sesudah ambang AWAL (5
@@ -159,6 +184,6 @@ void main() {
     expect(adaptiveAttempts, before + 1,
         reason: 'masa percobaan demosi kedua tidak datang pada ambang '
             'awal — backoff warisan tidak direset oleh pemulihan');
-    expect(l.stickyRung, LoadLadder.rungAdaptiveUri);
+    expect(l.stickyRung, LoadLadder.rungAdaptiveProxy);
   });
 }

@@ -14,6 +14,7 @@ import 'core/tokens.dart';
 import 'data/app_db.dart';
 import 'domain/models.dart';
 import 'player/audio_handler.dart';
+import 'player/silence_plan.dart';
 import 'player/queue_engine.dart' show ShuffleMode;
 import 'providers/provider_similarity.dart';
 import 'providers/ytmusic/ytmusic_provider.dart';
@@ -199,6 +200,10 @@ class _ClaiBootstrapAppState extends State<ClaiBootstrapApp> {
         // malas sesudah putar pertama agar trek berikutnya cepat.
         handler!.directRejectedHook =
             (t) => provider!.noteDirectFetchRejected(t.key);
+        // Ronde Pemulihan (KTR-024 lanjutan, 8115): cap suspect pada
+        // saat sinyal resolver lahir (bukan menunggu siklus tangga selesai).
+        provider!.directService.onProvenRejection =
+            (_) => handler!.noteNetworkRejection();
         // Pulihnya trek tertolak mengembalikan tangga ke anak adaptif:
         // satu 403 transien tidak mendemosi jalur untuk seluruh sesi.
         provider!.directService.onRecovered =
@@ -251,6 +256,15 @@ class _ClaiBootstrapAppState extends State<ClaiBootstrapApp> {
         if (focus != null) handler!.duckLowersVolume = focus != 'pause';
         final autoR = await db!.pref<bool>('playback.autoResume');
         if (autoR != null) handler!.autoResume = autoR;
+        // Ronde C4: pref Potong Hening (bawaan menyala + Sedang).
+        final silOn = await db!.pref<bool>('silence.enabled');
+        if (silOn != null) handler!.silenceEnabled = silOn;
+        final silSens = await db!.pref<String>('silence.sensitivity');
+        handler!.silenceSensitivity =
+            SilenceSensitivityParams.fromPref(silSens);
+        // Ronde C3: pref AutoEQ (bawaan mati).
+        final autoEq = await db!.pref<bool>('audiofx.auto');
+        if (autoEq != null) handler!.autoEqEnabled = autoEq;
       }),
       BootstrapStep(l10n.startupServices, () async {
         // Kait F2 Batch 1: scrobble ListenBrainz (token pengguna, default mati)

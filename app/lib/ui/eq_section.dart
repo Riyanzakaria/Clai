@@ -2,11 +2,11 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:permission_handler/permission_handler.dart';
 
 import '../app.dart';
 import '../core/clai_icons.dart';
 import '../core/tokens.dart';
+import '../player/autoeq_curve.dart';
 import '../services/audio_fx_service.dart';
 import '../l10n/l10n.dart';
 import '../services/observability.dart';
@@ -43,6 +43,8 @@ class _EqSectionState extends ConsumerState<EqSection> {
   bool? _supported;
   EqInfo? _info;
   bool _enabled = false;
+  bool _autoEq = false;
+  AutoEqCurve? _autoCurve;
   int _preset = -1;
   List<int> _bands = const [];
   StreamSubscription<int>? _sessionSub;
@@ -95,6 +97,27 @@ class _EqSectionState extends ConsumerState<EqSection> {
       }
     }
     final enabled = await db.pref<bool>('audiofx.enabled') ?? false;
+    final autoEq = await db.pref<bool>('audiofx.auto') ?? false;
+    // Ronde C3: kurva efektif trek berbunyi (bila auto menyala) —
+    // dinilai segar oleh analyzer (sidik berkas) dan cocok
+    // frekuensinya oleh resolver mini di sini untuk tampilan.
+    AutoEqCurve? autoCurve;
+    if (autoEq && info != null) {
+      final infoFreqs = info.centerFreqHz;
+      final cur = handler.engine.current;
+      if (cur != null) {
+        final src = handler.silenceSourceFor(cur);
+        if (src != null) {
+          final c = await handler.silenceAnalyzer.validAutoEq(cur, src);
+          if (c != null &&
+              c.freqsHz.length == infoFreqs.length &&
+              c.freqsHz.asMap().entries.every(
+                  (e) => e.value == infoFreqs[e.key])) {
+            autoCurve = c;
+          }
+        }
+      }
+    }
     final preset = await db.pref<int>('audiofx.preset') ?? -1;
     _namedPreset = await db.pref<String>('audiofx.namedPreset');
     final bandsRaw = await db.pref<List>('audiofx.bands');
@@ -106,10 +129,17 @@ class _EqSectionState extends ConsumerState<EqSection> {
         _supported = supported;
         _info = info;
         _enabled = enabled;
-        _preset = preset;
-        _bands = bands.isNotEmpty
-            ? bands
-            : (info?.bandLevels ?? const <int>[]);
+        _autoEq = autoEq;
+        _autoCurve = autoCurve;
+        _preset = autoCurve != null ? -1 : preset;
+        _bands = autoCurve != null
+            ? [
+                for (final g in autoCurve.gainsMb)
+                  g.clamp(info!.minLevel, info.maxLevel),
+              ]
+            : (bands.isNotEmpty
+                ? bands
+                : (info?.bandLevels ?? const <int>[]));
       });
     }
   }
@@ -126,6 +156,71 @@ class _EqSectionState extends ConsumerState<EqSection> {
         if (id != null) await _fx.eqRelease(id);
       }
     }
+  }
+
+  Future<void> _setAutoEq(bool v) async {
+    setState(() => _autoEq = v);
+    await ref.read(audioHandlerProvider).setAutoEqEnabled(v);
+    if (mounted) await _load();
+  }
+
+  /// Ambil alih manual (RANCANG-C3 §6): tindakan manual apa pun saat
+  /// auto menyala mematikan auto LEBIH DULU (pref + keadaan UI +
+  /// field handler, tanpa dialog), lalu tindakan manual berjalan
+  /// dari nilai yang tampil. Field handler ditetapkan langsung
+  /// (bukan setAutoEqEnabled) agar penerapan ulang handler tidak
+  /// menimpa nilai tampil dengan keadaan manual tersimpan lama
+  /// sebelum _save/_applyCurrent pemanggil berjalan.
+  Future<void> _takeOverManual() async {
+    if (!_autoEq) return;
+    setState(() {
+      _autoEq = false;
+      _autoCurve = null;
+    });
+    ref.read(audioHandlerProvider).autoEqEnabled = false;
+    await ref.read(appDbProvider).setPref('audiofx.auto', false);
+  }
+
+  String _autoStateText(AppLocalizations s) => !_autoEq
+      ? s.eqAutoOff
+      : (_autoCurve != null ? s.eqAutoCurve : s.eqAutoWaiting);
+
+  /// Baris saklar AutoEQ (DS §14: judul 17/700 satu baris + baris
+  /// keadaan 13 satu baris; tanpa teks penjelas di bawah kendali).
+  /// Induk mati → seluruh baris redup 45% dan saklar nonaktif
+  /// (pola panggung mati §6.14).
+  Widget _autoEqRow(AppLocalizations s, {required double horizontal}) {
+    return Opacity(
+      opacity: _enabled ? 1 : 0.45,
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(horizontal, 0, horizontal - 4, 0),
+        child: SizedBox(
+          height: 60,
+          child: Row(children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Text(s.eqAutoTitle,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: _rowTitleStyle),
+                Text(_autoStateText(s),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: _rowStateStyle),
+              ],
+            ),
+          ),
+          Switch(
+            value: _autoEq,
+            onChanged: _enabled ? _setAutoEq : null,
+          ),
+          ]),
+        ),
+      ),
+    );
   }
 
   Future<void> _applyCurrent() async {
@@ -176,6 +271,7 @@ class _EqSectionState extends ConsumerState<EqSection> {
   }
 
   Future<void> _applyNamedPreset(String name, EqInfo info) async {
+    await _takeOverManual();
     setState(() {
       _namedPreset = name;
       _preset = -1; // pola Clai = pita kustom, bukan preset perangkat
@@ -231,6 +327,7 @@ class _EqSectionState extends ConsumerState<EqSection> {
         value: _enabled,
         onChanged: _setEnabled,
       ),
+      _autoEqRow(s, horizontal: 16),
       if (info == null)
         ListTile(
           minTileHeight: 60,
@@ -279,6 +376,7 @@ class _EqSectionState extends ConsumerState<EqSection> {
           ],
           onChanged: (v) async {
               if (v == null) return;
+              await _takeOverManual();
               setState(() => _preset = v);
               await _save();
               await _applyCurrent();
@@ -321,6 +419,7 @@ class _EqSectionState extends ConsumerState<EqSection> {
                 });
               },
               onChangeEnd: (_) async {
+                await _takeOverManual();
                 await _save();
                 await _applyCurrent();
               },
@@ -366,6 +465,7 @@ class _EqSectionState extends ConsumerState<EqSection> {
             Switch(value: _enabled, onChanged: _setEnabled),
           ]),
         ),
+        _autoEqRow(s, horizontal: 20),
         if (info == null)
           // Ronde 8084: wadah kartu surface1 r20 DIBUANG — keadaan
           // menunggu tampil datar sebagai teks state di latar halaman.
@@ -443,6 +543,7 @@ class _EqSectionState extends ConsumerState<EqSection> {
                     });
                   },
                   onDragEnd: () async {
+                    await _takeOverManual();
                     await _save();
                     await _applyCurrent();
                   },
@@ -469,6 +570,7 @@ class _EqSectionState extends ConsumerState<EqSection> {
                     ? null
                     : (v) async {
                         if (v == null) return;
+                        await _takeOverManual();
                         setState(() {
                           _preset = v;
                           _touchedCustom = false;
@@ -700,8 +802,11 @@ class _BandTrackPainter extends CustomPainter {
 }
 
 /// Ubin sakelar Normalisasi — dipakai halaman Audio DAN layar EQ
-/// (satu kendali, satu pref, dua permukaan; logika izin mikrofon
-/// untuk pengukuran Visualizer sama persis seperti terbangun).
+/// (satu kendali, satu pref, dua permukaan).
+/// Ronde 8103 (C2): saklar TIDAK lagi meminta izin mikrofon —
+/// normalisasi trek katalog memakai metadata sumber, dan pengukuran
+/// Visualizer (kini khusus berkas lokal) meminta izinnya secara
+/// malas lewat cangkang saat trek lokal sungguh berbunyi.
 class NormalizationTile extends ConsumerStatefulWidget {
   const NormalizationTile({super.key});
   @override
@@ -729,15 +834,6 @@ class _NormalizationTileState extends ConsumerState<NormalizationTile> {
       value: _norm,
       onChanged: (v) async {
         setState(() => _norm = v);
-        if (v) {
-          // Pengukuran memakai Visualizer Android, yang MEWAJIBKAN izin
-          // mikrofon walau tidak merekam apa pun (F2 Batch 2.1).
-          final st = await Permission.microphone.request();
-          if (!st.isGranted && mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-                content: Text(context.l10n.normMicSnack)));
-          }
-        }
         await handler.setNormalization(v);
       },
     );

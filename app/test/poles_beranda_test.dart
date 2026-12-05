@@ -176,11 +176,13 @@ expect(primaryArtistName('Video'), '');
 expect(canOpenArtist(mk(names: 'Song')), isFalse);
 });
 
-test('pickArtistForName: persis didahulukan, lalu pertama, kosong → null', () {
+test('pickArtistForName: hanya persis; tanpa persis → null (Ronde 8092)', () {
 const a = Artist(providerId: 'ytmusic', id: 'UCa', name: 'Raissa Anggiani');
 const b = Artist(providerId: 'ytmusic', id: 'UCb', name: 'Raissa Anggiani Karaoke');
 expect(pickArtistForName([b, a], 'raissa anggiani')?.id, 'UCa');
-expect(pickArtistForName([b], 'Tidak Ada')?.id, 'UCb');
+// Cadang results.first DICABUT di Ronde 8092 (Paket Artis): tanpa
+// kecocokan persis resolusi gagal jujur, bukan membuka artis asing.
+expect(pickArtistForName([b], 'Tidak Ada'), isNull);
 expect(pickArtistForName(const [], 'X'), isNull);
 });
 });

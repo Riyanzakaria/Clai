@@ -138,7 +138,7 @@ void main() {
       // tracks); asersi versi mengikuti skema berjalan, bukan angka
       // ronde ini.
       expect(await d.getVersion(), AppDb.schemaVersion);
-      expect(AppDb.schemaVersion, 9);
+      expect(AppDb.schemaVersion, 14);
       final snap = _snap(
         played: ['p1'],
         manual: ['m1'],

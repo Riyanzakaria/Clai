@@ -36,6 +36,28 @@ abstract class MusicProvider {
   Future<StreamInfo?> resolveMuxedFallback(Track track) async => null;
 }
 
+/// Kemampuan OPSIONAL resolusi segar (Ronde 8102): resolusi
+/// yang melewati cache, dipakai mesin unduh saat URL kandidat
+/// mati di tengah pengambilan dan butuh URL yang SUNGGUH baru
+/// — resolusi biasa boleh mengembalikan URL mati yang sama
+/// dari cache memori/DB (penyegaran no-op yang terbukti di
+/// RANCANG-8102 §1.1).
+///
+/// Antarmuka terpisah, BUKAN anggota [MusicProvider]: menambah
+/// anggota (bahkan yang berimplementasi bawaan) mematahkan
+/// semua fake `implements MusicProvider` di suite. Provider
+/// yang tidak mengimplementasikan antarmuka ini disegarkan
+/// mesin unduh lewat resolusi biasanya — perilaku 8101 utuh.
+/// Hasil resolusi segar tetap boleh ditulis ke cache oleh
+/// pengimplementasi.
+abstract interface class FreshResolution {
+  /// [MusicProvider.resolveStream] tanpa membaca cache.
+  Future<StreamInfo> resolveStreamFresh(Track track, StreamQuality quality);
+
+  /// [MusicProvider.resolveMuxedFallback] tanpa membaca cache.
+  Future<StreamInfo?> resolveMuxedFallbackFresh(Track track);
+}
+
 /// Satu percobaan klien pada rantai resolusi — bahan laporan Diagnostik Putar (v4.1).
 class ClientAttempt {
   final String client;

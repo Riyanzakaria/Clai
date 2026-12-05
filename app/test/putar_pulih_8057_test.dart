@@ -95,8 +95,13 @@ void main() {
       // _Superseded) + pasca-pasang (kembali tanpa play). stillWanted
       // membaca arah sebaliknya (gen == _playGen) di dalam closure
       // resolusi.
-      expect(count(build, 'gen != _playGen'), 3,
-          reason: 'loop F2 + titik komit + pasca-pasang');
+      // Ronde 8098: penjaga ke-EMPAT disengaja — gerbang penyiap
+      // coba-ulang adaptif segar menolak bekerja untuk pembangunan
+      // yang sudah kalah generasi (cache trek kepala tidak dibuang
+      // atas nama pekerjaan yang sudah mati).
+      expect(count(build, 'gen != _playGen'), 4,
+          reason: 'loop F2 + titik komit + pasca-pasang + gerbang '
+              'penyiap coba-ulang 8098');
       expect(count(build, 'gen == _playGen'), greaterThanOrEqualTo(1),
           reason: 'closure stillWanted membaca generasi berjalan');
     });

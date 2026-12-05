@@ -22,6 +22,7 @@ import '../services/waveform.dart';
 import '../l10n/l10n.dart';
 import 'content_screen.dart';
 import 'radio_screen.dart';
+import 'silence_teach_sheet.dart';
 
 /// Dekorasi kartu baku DS: permukaan + garis tepi 1px samar + radius seragam.
 BoxDecoration claiCardDecoration({
@@ -1373,6 +1374,15 @@ Future<void> showTrackContextSheet(
                   context.l10n.ctxAddToPlaylist,
                   () => showAddToPlaylistSheet(context, ref, track),
                 ),
+                // Ronde C4: pintu ajaran Potong Hening — hanya untuk
+                // trek yang sedang berjalan (permukaan Player; posisi
+                // putar berjalan adalah bahan penanda dua langkahnya).
+                if (handler.engine.current?.key == track.key)
+                  act(
+                    ClaiIcons.musicNote,
+                    'Potong hening trek ini',
+                    () => openSilenceTeachSheet(context, ref, track),
+                  ),
                 // Unduh (F2, DS 6.8): berkas lokal perangkat tidak perlu diunduh.
                 if (track.providerId != 'local')
                   Builder(

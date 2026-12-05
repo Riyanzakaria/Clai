@@ -204,9 +204,11 @@ void main() {
         ),
         throwsA(isA<DirectSuperseded>()),
       );
-      expect(tried, [LoadLadder.rungAdaptiveUri]);
+      // Ronde 8099: anak 0 kini anak proxy adaptif — anak pertama
+      // yang dicoba (dan lengket awal) adalah dia.
+      expect(tried, [LoadLadder.rungAdaptiveProxy]);
       expect(rungFailedCalls, 0);
-      expect(l.stickyRung, LoadLadder.rungAdaptiveUri);
+      expect(l.stickyRung, LoadLadder.rungAdaptiveProxy);
     });
 
     test('galat biasa tetap menaiki tangga walau predikat batal terpasang',
@@ -216,14 +218,23 @@ void main() {
       final winner = await l.run(
         attempt: (rung) async {
           tried.add(rung);
-          if (rung == LoadLadder.rungAdaptiveUri) {
+          // Ronde 8099: galat biasa diletakkan pada DUA anak pertama
+          // (proxy & adaptif URI) agar panjatnya terlihat sampai anak
+          // terakhir; maksud uji tidak berubah — predikat batal yang
+          // terpasang tidak menelan galat biasa di anak mana pun.
+          if (rung == LoadLadder.rungAdaptiveProxy ||
+              rung == LoadLadder.rungAdaptiveUri) {
             throw StateError('source error');
           }
         },
         isAbortError: (e) => e is DirectSuperseded,
       );
       expect(winner, LoadLadder.rungMuxedUri);
-      expect(tried, [LoadLadder.rungAdaptiveUri, LoadLadder.rungMuxedUri]);
+      expect(tried, [
+        LoadLadder.rungAdaptiveProxy,
+        LoadLadder.rungAdaptiveUri,
+        LoadLadder.rungMuxedUri,
+      ]);
     });
 
     test('childFor meneruskan stillWanted ke resolusi adaptif', () async {
