@@ -1572,6 +1572,17 @@
       }
     }
   },
+  "shuffleCardSmartProgress": "Acak Cerdas · {done} dari {total} sudah diputar dalam siklus ini",
+  "@shuffleCardSmartProgress": {
+    "placeholders": {
+      "done": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
   "shuffleReshuffle": "Acak ulang",
   "shuffleOrderTitle": "Urutan putar berikutnya",
   "shuffleCardOffSub": "Mati — lagu mengikuti urutan aslinya",

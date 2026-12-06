@@ -1,6 +1,5 @@
 import 'dart:io';
 
-import 'package:audio_service/audio_service.dart';
 import 'package:clai/player/queue_engine.dart' as qe;
 import 'package:clai/ui/queue_screen.dart';
 import 'package:clai/ui/shuffle_button_state.dart';
@@ -114,25 +113,23 @@ void main() {
           shuffleButtonLook(qe.ShuffleMode.smart), ShuffleButtonLook.smart);
     });
 
-    test('ketuk: dari mati menyalakan murni; mode aktif apa pun → mati', () {
-      expect(shuffleTapTarget(qe.ShuffleMode.off),
-          AudioServiceShuffleMode.all);
-      expect(shuffleTapTarget(qe.ShuffleMode.pure),
-          AudioServiceShuffleMode.none);
-      // Inti cacat 20:40: ketuk saat CERDAS tidak boleh menukarnya
-      // diam-diam menjadi murni — sasaran satu-satunya adalah mati.
-      expect(shuffleTapTarget(qe.ShuffleMode.smart),
-          AudioServiceShuffleMode.none);
+    test('ketuk murni berputar mati → murni → cerdas → mati', () {
+      expect(shuffleTapTarget(qe.ShuffleMode.off), ShuffleTapTarget.pure);
+      expect(shuffleTapTarget(qe.ShuffleMode.pure), ShuffleTapTarget.smart);
+      expect(shuffleTapTarget(qe.ShuffleMode.smart), ShuffleTapTarget.off);
     });
 
-    test('kabel sumber: kedua transportasi Player memakai pemetaan bersama', () {
+    test('kabel sumber: kedua transportasi memakai pengiriman bersama', () {
       final src = File('lib/ui/player_sheet.dart').readAsStringSync();
       expect(src, contains('shuffle_button_state.dart'));
       expect(src, contains('shuffleButtonLook'));
-      expect(src, contains('shuffleTapTarget'));
+      expect(src, contains('dispatchShuffleTap'));
+      expect(RegExp('dispatchShuffleTap').allMatches(src).length, 2);
       expect(src, contains('smartBadge'));
-      // Lencana berlian pembeda cerdas benar-benar digambar _CtrlButton.
-      expect(src, contains('math.pi / 4'));
+      final badgeSrc =
+          File('lib/ui/shuffle_button_state.dart').readAsStringSync();
+      expect(badgeSrc, contains('math.pi / 4'));
+      expect(badgeSrc, contains('width: 7, height: 7'));
     });
 
     test('handler: jalur sistem tidak menukar cerdas→murni (penjaga lama utuh)', () {
