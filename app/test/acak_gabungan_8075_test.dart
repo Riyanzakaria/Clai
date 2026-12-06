@@ -542,7 +542,7 @@ void main() {
       await tester.pumpAndSettle();
       final l10n = AppLocalizations.of(
         tester.element(find.byType(QueueScreen)),
-      )!;
+      );
 
       await tester.runAsync(() => handler.setSmartShuffle(true));
       await tester.pumpAndSettle();
@@ -673,7 +673,11 @@ class _FakeProvider implements MusicProvider {
           mimeType: 'audio/mp4',
           expiresAt: DateTime.now().add(const Duration(hours: 1)));
   @override
-  Future<StreamInfo?> resolveMuxedFallback(Track track) async => null;
+  Future<StreamInfo?> resolveMuxedFallback(Track track) async => StreamInfo(
+        url: 'https://example.invalid/${track.id}/muxed',
+        mimeType: 'audio/mp4',
+        expiresAt: DateTime.now().add(const Duration(hours: 1)),
+      );
 }
 
 class _FakeSimilarity implements SimilaritySource {
