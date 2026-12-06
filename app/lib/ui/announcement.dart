@@ -115,9 +115,7 @@ class _FeatureAnnouncementCardState
   }
 
   void _answer() {
-    unawaited(ref
-        .read(updateControllerProvider)
-        .dismissAnnouncement(closeImmediately: true));
+    unawaited(ref.read(updateControllerProvider).dismissAnnouncement());
   }
 
   Future<void> _followCta(AnnounceSurface surface) async {
@@ -377,11 +375,9 @@ class PatchInstalledBanner extends ConsumerWidget {
             ),
             if (notes.isNotEmpty)
               TextButton(
-                onPressed: () async {
-                  await upd.dismissAnnouncement();
-                  if (context.mounted) {
-                    openInstalledNotesSheet(context, notes);
-                  }
+                onPressed: () {
+                  unawaited(upd.dismissAnnouncement());
+                  openInstalledNotesSheet(context, notes);
                 },
                 child: Text(l.patchInstalledSee),
               ),

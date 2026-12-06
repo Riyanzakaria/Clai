@@ -86,6 +86,12 @@ class _FailingPrefsDb extends AppDb {
   Future<T?> pref<T>(String key) async => throw StateError('pref unavailable');
 }
 
+class _FailingCollectionMetaDb extends AppDb {
+  @override
+  Future<List<Track>> likedTracks() async =>
+      throw StateError('collection unavailable');
+}
+
 
 /// Serap notis debug WARISAN panel (pola 8076 persis): ListTile
 /// telanjang di kartu DecoratedBox → aseran "ink splashes may be
@@ -364,6 +370,13 @@ void main() {
   });
 
   group('kepala Koleksi', () {
+    test('kegagalan agregat menjadi hasil unavailable, bukan exception',
+        () async {
+      final result = await loadCollectionMeta(
+          _FailingCollectionMetaDb(), const [], const []);
+      expect(result, isA<CollectionMetaUnavailable>());
+    });
+
     testWidgets('markah menggantikan gir di Koleksi', (tester) async {
       late Directory dir;
       late AppDb db;

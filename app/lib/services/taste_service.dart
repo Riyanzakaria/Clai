@@ -32,17 +32,48 @@ class TasteService extends ChangeNotifier {
   bool get loaded => _loaded;
 
   bool _samaranOn = false;
+  bool _samaranChanged = false;
   bool get samaranOn => _samaranOn;
 
+  bool _samaranHowSeen = false;
+  bool _samaranHowSeenLoaded = false;
+  bool _samaranHowSeenMarked = false;
+  Future<void>? _samaranHowSeenLoad;
+
+  bool get samaranHowSeen => _samaranHowSeen;
+
   double _recentEmphasis = 1.0;
+  bool _recentEmphasisChanged = false;
   double get recentEmphasis => _recentEmphasis;
 
   List<TasteExclusion> _exclusions = const [];
   List<TasteExclusion> get exclusions => _exclusions;
 
+  Future<void> ensureLoaded() {
+    if (_samaranHowSeenLoaded) return Future<void>.value();
+    return _samaranHowSeenLoad ??= _loadSamaranHowSeen();
+  }
+
+  Future<void> _loadSamaranHowSeen() async {
+    try {
+      final seen =
+          await db.pref<bool>(AppDb.prefTasteSamaranHowSeen) ?? false;
+      if (!_samaranHowSeenMarked) _samaranHowSeen = seen;
+    } catch (_) {
+      if (!_samaranHowSeenMarked) _samaranHowSeen = false;
+    } finally {
+      _samaranHowSeenLoaded = true;
+    }
+  }
+
   Future<void> load() async {
-    _samaranOn = await db.pref<bool>(AppDb.prefTasteSamaran) ?? false;
-    _recentEmphasis = await db.tasteRecentEmphasis();
+    await ensureLoaded();
+    if (!_samaranChanged) {
+      _samaranOn = await db.pref<bool>(AppDb.prefTasteSamaran) ?? false;
+    }
+    if (!_recentEmphasisChanged) {
+      _recentEmphasis = await db.tasteRecentEmphasis();
+    }
     _exclusions = await db.tasteExclusions();
     _loaded = true;
     notifyListeners();
@@ -55,21 +86,36 @@ class TasteService extends ChangeNotifier {
 
   // ---------------- Mode Samaran ----------------
 
-  Future<void> setSamaran(bool on) async {
-    if (_samaranOn == on) return;
+  Future<void> setSamaran(bool on) {
+    if (_samaranOn == on) return Future<void>.value();
     _samaranOn = on;
+    _samaranChanged = true;
     notifyListeners();
-    await db.setPref(AppDb.prefTasteSamaran, on);
+    return _persist(AppDb.prefTasteSamaran, on);
+  }
+
+  Future<void> markSamaranHowSeen() {
+    _samaranHowSeenMarked = true;
+    _samaranHowSeenLoaded = true;
+    _samaranHowSeen = true;
+    return _persist(AppDb.prefTasteSamaranHowSeen, true);
+  }
+
+  Future<void> _persist(String key, Object value) async {
+    try {
+      await db.setPref(key, value);
+    } catch (_) {}
   }
 
   // ---------------- Bobot rekomendasi ----------------
 
-  Future<void> setRecentEmphasis(double e) async {
+  Future<void> setRecentEmphasis(double e) {
     final v = e.clamp(0.0, 1.0).toDouble();
-    if (_recentEmphasis == v) return;
+    if (_recentEmphasis == v) return Future<void>.value();
     _recentEmphasis = v;
+    _recentEmphasisChanged = true;
     notifyListeners();
-    await db.setPref(AppDb.prefTasteRecentEmphasis, v);
+    return _persist(AppDb.prefTasteRecentEmphasis, v);
   }
 
   // ---------------- Pengecualian ----------------

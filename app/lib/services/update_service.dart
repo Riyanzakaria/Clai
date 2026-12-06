@@ -418,22 +418,18 @@ class UpdateController extends ChangeNotifier {
   /// Pengguna menutup pengumuman (B1 lewat CTA/"Nanti saja", B2 lewat
   /// ✕/"Lihat"): basis dimajukan ke versi terpasang, keadaan dibersih-
   /// kan — tidak tampil lagi untuk versi ini, selamanya.
-  Future<void> dismissAnnouncement({bool closeImmediately = false}) {
-    if (closeImmediately) _clearAnnouncement();
-    return _persistAnnouncementDismissal(closeImmediately: closeImmediately);
+  Future<void> dismissAnnouncement() {
+    _clearAnnouncement();
+    return _persistAnnouncementDismissal();
   }
 
-  Future<void> _persistAnnouncementDismissal(
-      {required bool closeImmediately}) async {
+  Future<void> _persistAnnouncementDismissal() async {
     try {
       final v = await SysChannel.appVersion();
       if (v != null) {
         await _markAnnounceSeen(v.name, SysChannel.baseBuildOf(v.code));
       }
-    } catch (_) {
-      if (!closeImmediately) rethrow;
-    }
-    if (!closeImmediately) _clearAnnouncement();
+    } catch (_) {}
   }
 
   void _clearAnnouncement() {

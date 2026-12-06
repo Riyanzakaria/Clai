@@ -20,8 +20,26 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:clai/app.dart';
 import 'package:clai/data/app_db.dart';
 import 'package:clai/l10n/app_localizations.dart';
+import 'package:clai/services/taste_service.dart';
 import 'package:clai/ui/samaran_pill.dart';
 import 'package:clai/ui/taste_control_screen.dart';
+
+class _FailingTastePrefsDb extends AppDb {
+  int reads = 0;
+  int writes = 0;
+
+  @override
+  Future<T?> pref<T>(String key) async {
+    reads++;
+    throw StateError('preference unavailable');
+  }
+
+  @override
+  Future<void> setPref(String key, Object? value) async {
+    writes++;
+    throw StateError('preference unavailable');
+  }
+}
 
 void main() {
   setUpAll(() {
@@ -88,6 +106,30 @@ void main() {
         await Future<void>.delayed(const Duration(milliseconds: 50));
       }
     }
+
+    test('pilihan penjelas single-flight dan tulis pref best-effort', () async {
+      final failingDb = _FailingTastePrefsDb();
+      final service = TasteService(failingDb);
+      addTearDown(service.dispose);
+
+      final firstLoad = service.ensureLoaded();
+      final secondLoad = service.ensureLoaded();
+      expect(identical(firstLoad, secondLoad), isTrue);
+      await Future.wait([firstLoad, secondLoad]);
+      expect(failingDb.reads, 1);
+      expect(service.samaranHowSeen, isFalse);
+
+      final mark = service.markSamaranHowSeen();
+      expect(service.samaranHowSeen, isTrue);
+      await mark;
+      final activate = service.setSamaran(true);
+      expect(service.samaranOn, isTrue);
+      await activate;
+      await service.setRecentEmphasis(0.5);
+      expect(failingDb.writes, 3);
+      expect(service.samaranOn, isTrue);
+      expect(service.samaranHowSeen, isTrue);
+    });
 
     testWidgets('pil: lembar tampil dulu; Batal → tetap mati', (tester) async {
       await tester.runAsync(() async {
