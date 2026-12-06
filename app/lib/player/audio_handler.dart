@@ -8020,23 +8020,23 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         _consecutiveFailures++;
         notices.add(l10n.noticeSkippedUnplayable(cur.title));
         if (_consecutiveFailures >= 3 || probationAttempt) {
-        _recoveryPending = false;
-        _lastPauseCause = PauseCause.autoStop;
-        _playIntentActive = false;
-        _autoStopAt = DateTime.now();
-        _probationActive = false;
-        _probationCandidateKey = null;
-        Observability.instance.log(
-          'berhenti-otomatis',
-          'gagalBeruntun=$_consecutiveFailures trek="${cur.title}" '
-              'kunci=${cur.key} jalur=crossfade',
-        );
-        notices.add(l10n.noticeAutoStop);
-        await _activePlayer.stop();
-        _consecutiveFailures = 0;
-        _consecutiveDoorCuts = 0;
-        return;
-      }
+          _recoveryPending = false;
+          _lastPauseCause = PauseCause.autoStop;
+          _playIntentActive = false;
+          _autoStopAt = DateTime.now();
+          _probationActive = false;
+          _probationCandidateKey = null;
+          Observability.instance.log(
+            'berhenti-otomatis',
+            'gagalBeruntun=$_consecutiveFailures trek="${cur.title}" '
+                'kunci=${cur.key} jalur=crossfade',
+          );
+          notices.add(l10n.noticeAutoStop);
+          await _activePlayer.stop();
+          _consecutiveFailures = 0;
+          _consecutiveDoorCuts = 0;
+          return;
+        }
       }
       await _xfSkipNext();
       return;
@@ -8129,23 +8129,23 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       _consecutiveFailures++;
       notices.add(l10n.noticeSkippedUnplayable(cur.title));
       if (_consecutiveFailures >= 3 || probationAttempt) {
-      _recoveryPending = false;
-      _lastPauseCause = PauseCause.autoStop;
-      _playIntentActive = false;
-      _autoStopAt = DateTime.now();
-      _probationActive = false;
-      _probationCandidateKey = null;
-      Observability.instance.log(
-        'berhenti-otomatis',
-        'gagalBeruntun=$_consecutiveFailures trek="${cur.title}" '
-            'kunci=${cur.key} jalur=gapless',
-      );
-      notices.add(l10n.noticeAutoStop);
-      await _player.stop();
-      _consecutiveFailures = 0;
-      _consecutiveDoorCuts = 0;
-      return;
-    }
+        _recoveryPending = false;
+        _lastPauseCause = PauseCause.autoStop;
+        _playIntentActive = false;
+        _autoStopAt = DateTime.now();
+        _probationActive = false;
+        _probationCandidateKey = null;
+        Observability.instance.log(
+          'berhenti-otomatis',
+          'gagalBeruntun=$_consecutiveFailures trek="${cur.title}" '
+              'kunci=${cur.key} jalur=gapless',
+        );
+        notices.add(l10n.noticeAutoStop);
+        await _player.stop();
+        _consecutiveFailures = 0;
+        _consecutiveDoorCuts = 0;
+        return;
+      }
     }
     await skipToNext();
   }
