@@ -104,10 +104,18 @@ class AmbientController extends StateNotifier<AmbientState> {
   }
 
   Future<void> _loadPrefs() async {
-    final enabled = await db.pref<bool>('ui.themeDynamic') ?? true;
-    final strengthName = await db.pref<String>('ui.ambientStrength');
-    final breathing = await db.pref<bool>('ui.ambientBreathing') ?? true;
-    final reduce = await db.pref<bool>('ui.reduceEffects') ?? false;
+    late final bool enabled;
+    late final String? strengthName;
+    late final bool breathing;
+    late final bool reduce;
+    try {
+      enabled = await db.pref<bool>('ui.themeDynamic') ?? true;
+      strengthName = await db.pref<String>('ui.ambientStrength');
+      breathing = await db.pref<bool>('ui.ambientBreathing') ?? true;
+      reduce = await db.pref<bool>('ui.reduceEffects') ?? false;
+    } catch (_) {
+      return;
+    }
     if (!mounted) return;
     state = state.copyWith(
       enabled: enabled,

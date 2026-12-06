@@ -24,6 +24,7 @@ import 'package:clai/l10n/app_localizations.dart';
 import 'package:clai/player/audio_handler.dart';
 import 'package:clai/player/similarity.dart';
 import 'package:clai/providers/music_provider.dart';
+import 'package:clai/services/ambient_controller.dart';
 import 'package:clai/ui/collection_screen.dart';
 import 'package:clai/ui/menu_drawer.dart';
 import 'package:clai/ui/session_vault_screen.dart';
@@ -78,6 +79,11 @@ class _FakeSimilarity implements SimilaritySource {
   Future<List<Track>> artistTopTracks(String artistId) async => const [];
   @override
   Future<List<Track>> sameGenre(Track seed) async => const [];
+}
+
+class _FailingPrefsDb extends AppDb {
+  @override
+  Future<T?> pref<T>(String key) async => throw StateError('pref unavailable');
 }
 
 
@@ -384,7 +390,7 @@ void main() {
             localizationsDelegates: AppLocalizations.localizationsDelegates,
             supportedLocales: AppLocalizations.supportedLocales,
             locale: const Locale('id'),
-            home: const CollectionScreen(),
+            home: const Scaffold(body: CollectionScreen()),
           ),
         ));
         await tester.pump(const Duration(milliseconds: 300));
@@ -394,5 +400,15 @@ void main() {
             reason: 'gir Pengaturan lama tidak boleh tersisa di Koleksi');
       });
     });
+  });
+
+  test('AmbientController mempertahankan bawaan bila muat pref gagal',
+      () async {
+    final controller = AmbientController(_FailingPrefsDb());
+    addTearDown(controller.dispose);
+
+    await Future<void>.delayed(Duration.zero);
+
+    expect(controller.state, AmbientState.initial);
   });
 }
