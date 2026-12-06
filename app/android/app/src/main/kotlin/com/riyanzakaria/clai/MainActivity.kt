@@ -13,6 +13,9 @@ import android.net.Uri
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.audiofx.AudioEffect
 import android.media.audiofx.Equalizer
 import android.media.audiofx.Visualizer
@@ -39,7 +42,9 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.InputStream
 import java.util.Locale
+import kotlin.math.cos
 import kotlin.math.log10
+import kotlin.math.min
 import kotlin.math.sqrt
 
 class MainActivity : AudioServiceActivity() {
@@ -122,6 +127,18 @@ class MainActivity : AudioServiceActivity() {
             lastVisError = "${e.javaClass.simpleName}: ${e.message}"
             false
         }
+    }
+
+    // Ronde 8105 (A-P2): penegasan ATOMIK — lepas + buat + aktifkan
+    // dalam satu panggilan, tanpa celah antar-langkah di sisi Dart.
+    // visStart dulu no-op-true bila sesi sudah di peta: penjaga
+    // mengira rantai pulih padahal Visualizer-nya tak pernah dibuat
+    // ulang (bedah A-K2). Di sini sesi lama SELALU dilepas dulu,
+    // lalu dibuat baru; boolean yang kembali adalah hasil
+    // konstruksi yang sesungguhnya.
+    private fun visRestart(sessionId: Int): Boolean {
+        visStop(sessionId)
+        return visStart(sessionId)
     }
 
     private fun visStop(sessionId: Int) {
@@ -570,6 +587,34 @@ class MainActivity : AudioServiceActivity() {
                     result.notImplemented()
                 }
             }
+        // Ronde C4 'clai/silence': analisis hening berkas lokal/unduhan.
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "clai/silence")
+            .setMethodCallHandler { call, result ->
+                if (call.method == "analyze") {
+                    val source = call.argument<String>("source")
+                    // Ronde C3: argumen OPSIONAL bandFreqsHz (List<Int>,
+                    // frekuensi tengah pita EQ dalam Hz). Tanpa argumen
+                    // ini perilaku & hasil persis kontrak C4.
+                    val bandFreqsHz = call.argument<List<Int>>("bandFreqsHz")
+                    if (source == null) {
+                        result.error("analisis-gagal", "sumber kosong", null)
+                    } else {
+                        Thread {
+                            try {
+                                val out = analyzeSilence(source, bandFreqsHz)
+                                runOnUiThread { result.success(out) }
+                            } catch (e: Exception) {
+                                runOnUiThread {
+                                    result.error("analisis-gagal",
+                                        e.message ?: "Berkas tidak dapat dianalisis.", null)
+                                }
+                            }
+                        }.start()
+                    }
+                } else {
+                    result.notImplemented()
+                }
+            }
         // Diagnostik Putar (v4.2): ekor logcat proses SENDIRI. just_audio hanya menulis
         // sebab natif ExoPlayer (mis. "TYPE_SOURCE: ... Response code: 403") ke logcat —
         // tidak pernah ke Dart. Android mengizinkan aplikasi membaca log prosesnya
@@ -760,6 +805,19 @@ class MainActivity : AudioServiceActivity() {
                                 lastVisError ?: "Visualizer gagal dimulai", null)
                         }
                     }
+                    // Ronde 8105 (A-P2): penegasan atomik lepas+buat+
+                    // aktifkan — kontrak hasil sama dengan visStart.
+                    "visRestart" -> {
+                        val sessionId = call.argument<Int>("sessionId")
+                        if (sessionId == null) {
+                            result.error("gagal", "sessionId kosong", null)
+                        } else if (visRestart(sessionId)) {
+                            result.success(true)
+                        } else {
+                            result.error("vis-gagal",
+                                lastVisError ?: "Visualizer gagal ditegaskan ulang", null)
+                        }
+                    }
                     "visStop" -> {
                         val sessionId = call.argument<Int>("sessionId")
                         if (sessionId != null) visStop(sessionId)
@@ -941,6 +999,276 @@ class MainActivity : AudioServiceActivity() {
                     shareSink = null
                 }
             })
+    }
+
+    // Ronde C4 'clai/silence': dekode berkas audio (MediaExtractor +
+    // MediaCodec) menjadi RMS dBFS per jendela 100 ms, mono. Berjalan di
+    // thread latar pemanggil. Kegagalan (berkas tak terbaca, codec tak
+    // didukung) dilempar sebagai pengecualian berpesan manusiawi agar
+    // Dart mencatatnya sebagai galat terstruktur — bukan crash.
+    private fun analyzeSilence(
+        source: String,
+        bandFreqsHz: List<Int>? = null
+    ): Map<String, Any?> {
+        val extractor = MediaExtractor()
+        var codec: MediaCodec? = null
+        try {
+            val uri = Uri.parse(source)
+            if (uri.scheme == "content") {
+                extractor.setDataSource(this, uri, null)
+            } else {
+                extractor.setDataSource(uri.path ?: source)
+            }
+            var trackIndex = -1
+            var format: MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val f = extractor.getTrackFormat(i)
+                val mime = f.getString(MediaFormat.KEY_MIME) ?: ""
+                if (mime.startsWith("audio/")) {
+                    trackIndex = i
+                    format = f
+                    break
+                }
+            }
+            if (trackIndex < 0 || format == null) {
+                throw IllegalStateException("Berkas ini tidak punya jalur audio.")
+            }
+            extractor.selectTrack(trackIndex)
+            val mime = format.getString(MediaFormat.KEY_MIME)
+                ?: throw IllegalStateException("Format audio tidak dikenal.")
+            val sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+            val channels = if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT))
+                format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 1
+            val durationMs = if (format.containsKey(MediaFormat.KEY_DURATION))
+                (format.getLong(MediaFormat.KEY_DURATION) / 1000L) else 0L
+            codec = MediaCodec.createDecoderByType(mime)
+            codec.configure(format, null, null, 0)
+            codec.start()
+            val windowSamples = maxOf(1, sampleRate / 10)
+            val windows = mutableListOf<Double>()
+            var sumSq = 0.0
+            var count = 0
+            // Ronde C3 (AutoEQ): energi per pita pada loop dekode yang
+            // sama. Tepi pita = rata-rata geometris frekuensi tengah
+            // yang berurutan; tepi luar 20 Hz dan min(20 kHz, Nyquist).
+            // Sampel mono
+            // jendela disimpan hanya bila pita diminta. Kegagalan apa
+            // pun di jalur pita menandai bandFailed → bandDb null,
+            // hasil hening tetap kembali normal.
+            val bandCount = bandFreqsHz?.size ?: 0
+            val bandEdges: DoubleArray? = if (bandCount > 0) {
+                DoubleArray(bandCount + 1).also { e ->
+                    e[0] = 20.0
+                    e[bandCount] = min(20000.0, sampleRate / 2.0)
+                    for (i in 1 until bandCount) {
+                        e[i] = sqrt(
+                            bandFreqsHz!![i - 1].toDouble() *
+                                bandFreqsHz[i].toDouble()
+                        )
+                    }
+                }
+            } else null
+            val bandPowerSum = DoubleArray(bandCount)
+            var bandWindows = 0
+            var bandFailed = false
+            // Ukuran FFT: pangkat dua terbesar ≤ sampel jendela,
+            // minimum 1024 (sampel kurang dari itu di-nol-pad).
+            var bandFftSize = 1024
+            while (bandFftSize * 2 <= windowSamples) bandFftSize *= 2
+            val windowBuf: DoubleArray? =
+                if (bandCount > 0) DoubleArray(windowSamples) else null
+            fun flushWindow() {
+                val rms = if (count > 0) sqrt(sumSq / count) else 0.0
+                val db = if (rms <= 0.0) -96.0 else (20 * log10(rms)).coerceIn(-96.0, 0.0)
+                windows.add(db)
+                if (windowBuf != null && bandEdges != null && !bandFailed) {
+                    // Hanya jendela ISI (RMS broadband ≥ −50 dBFS)
+                    // yang menilai spektrum (RANCANG-C3 §3).
+                    if (db >= -50.0 && count > 0) {
+                        try {
+                            val perBand = fftBandPowers(
+                                windowBuf, count, bandFftSize,
+                                sampleRate, bandEdges)
+                            for (b in 0 until bandCount) {
+                                bandPowerSum[b] += perBand[b]
+                            }
+                            bandWindows++
+                        } catch (e: Exception) {
+                            bandFailed = true
+                        }
+                    }
+                }
+                sumSq = 0.0
+                count = 0
+            }
+            val info = MediaCodec.BufferInfo()
+            var inputDone = false
+            var outputDone = false
+            var framePos = 0 // posisi contoh dalam bingkai interleaved
+            var monoAcc = 0.0
+            while (!outputDone) {
+                if (!inputDone) {
+                    val inIdx = codec.dequeueInputBuffer(10000)
+                    if (inIdx >= 0) {
+                        val inBuf = codec.getInputBuffer(inIdx)
+                            ?: throw IllegalStateException("Dekoder tidak memberi penyangga masuk.")
+                        inBuf.clear()
+                        val size = extractor.readSampleData(inBuf, 0)
+                        if (size < 0) {
+                            codec.queueInputBuffer(
+                                inIdx, 0, 0, 0,
+                                MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            inputDone = true
+                        } else {
+                            codec.queueInputBuffer(
+                                inIdx, 0, size, extractor.sampleTime, 0)
+                            extractor.advance()
+                        }
+                    }
+                }
+                val outIdx = codec.dequeueOutputBuffer(info, 10000)
+                if (outIdx >= 0) {
+                    val outBuf = codec.getOutputBuffer(outIdx)
+                    if (outBuf != null && info.size > 0) {
+                        // PCM 16-bit little-endian (keluaran dekoder baku).
+                        val end = info.offset + info.size
+                        var p = info.offset
+                        while (p + 1 < end) {
+                            val lo = outBuf.get(p).toInt() and 0xFF
+                            val hi = outBuf.get(p + 1).toInt()
+                            val sample = ((hi shl 8) or lo).toShort().toInt() / 32768.0
+                            monoAcc += sample
+                            framePos++
+                            if (framePos >= channels) {
+                                val mono = monoAcc / channels
+                                sumSq += mono * mono
+                                if (windowBuf != null && count < windowBuf.size) {
+                                    windowBuf[count] = mono
+                                }
+                                count++
+                                framePos = 0
+                                monoAcc = 0.0
+                                if (count >= windowSamples) flushWindow()
+                            }
+                            p += 2
+                        }
+                    }
+                    codec.releaseOutputBuffer(outIdx, false)
+                    if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
+                        outputDone = true
+                    }
+                }
+            }
+            if (count > 0) flushWindow()
+            if (windows.isEmpty()) {
+                throw IllegalStateException("Berkas ini tidak menghasilkan bunyi yang bisa diukur.")
+            }
+            val out = mutableMapOf<String, Any?>(
+                "durationMs" to (if (durationMs > 0) durationMs else windows.size * 100L),
+                "windows" to windows
+            )
+            if (bandCount > 0) {
+                // Jendela isi < 10 → data tidak cukup → bandDb null.
+                // bandDb adalah level RELATIF antar pita (kalibrasi
+                // absolut gugur di rumus gain Dart). Lantai −96 dB
+                // dipertahankan; langit-langit TIDAK ada: daya pita
+                // mentah (jumlah daya bin FFT ber-jendela Hann) memang
+                // bisa positif (isi panas ±+40 dB) — jepit 0 dB akan
+                // meratakan semua pita panas dan menghancurkan
+                // perbedaan relatif yang dipakai rumus kurva.
+                val bandDb: List<Double>? =
+                    if (!bandFailed && bandWindows >= 10) {
+                        List(bandCount) { b ->
+                            val avg = bandPowerSum[b] / bandWindows
+                            if (avg > 0.0) (10 * log10(avg)).coerceAtLeast(-96.0)
+                            else -96.0
+                        }
+                    } else null
+                out["bandDb"] = bandDb
+                out["bandWindows"] = bandWindows
+            }
+            return out
+        } finally {
+            try { codec?.stop() } catch (_: Exception) {}
+            try { codec?.release() } catch (_: Exception) {}
+            try { extractor.release() } catch (_: Exception) {}
+        }
+    }
+
+    /// Ronde C3: daya per pita untuk SATU jendela isi. FFT radix-2
+    /// iteratif atas sampel mono ber-jendela Hann (zero-pad ke
+    /// [fftSize]); daya bin (re²+im²) diakumulasi ke pita menurut
+    /// tepi [edges] (Hz). Kalibrasi absolut gugur di rumus gain Dart
+    /// (yang dipakai hanya level relatif antar pita).
+    private fun fftBandPowers(
+        samples: DoubleArray,
+        count: Int,
+        fftSize: Int,
+        sampleRate: Int,
+        edges: DoubleArray
+    ): DoubleArray {
+        val re = DoubleArray(fftSize)
+        val im = DoubleArray(fftSize)
+        val n = minOf(count, fftSize)
+        for (i in 0 until n) {
+            val w = if (n > 1) {
+                0.5 * (1.0 - cos(2.0 * Math.PI * i / (n - 1)))
+            } else 1.0
+            re[i] = samples[i] * w
+        }
+        // Bit-reversal.
+        var j = 0
+        for (i in 1 until fftSize) {
+            var bit = fftSize shr 1
+            while (j and bit != 0) {
+                j = j xor bit
+                bit = bit shr 1
+            }
+            j = j or bit
+            if (i < j) {
+                val tr = re[i]; re[i] = re[j]; re[j] = tr
+                val ti = im[i]; im[i] = im[j]; im[j] = ti
+            }
+        }
+        // Butterfly Cooley–Tukey.
+        var len = 2
+        while (len <= fftSize) {
+            val ang = -2.0 * Math.PI / len
+            val wr = cos(ang)
+            val wi = kotlin.math.sin(ang)
+            var i = 0
+            while (i < fftSize) {
+                var cwr = 1.0
+                var cwi = 0.0
+                for (k in 0 until len / 2) {
+                    val ur = re[i + k]
+                    val ui = im[i + k]
+                    val vr = re[i + k + len / 2] * cwr - im[i + k + len / 2] * cwi
+                    val vi = re[i + k + len / 2] * cwi + im[i + k + len / 2] * cwr
+                    re[i + k] = ur + vr
+                    im[i + k] = ui + vi
+                    re[i + k + len / 2] = ur - vr
+                    im[i + k + len / 2] = ui - vi
+                    val nwr = cwr * wr - cwi * wi
+                    cwi = cwr * wi + cwi * wr
+                    cwr = nwr
+                }
+                i += len
+            }
+            len = len shl 1
+        }
+        val bands = DoubleArray(edges.size - 1)
+        val half = fftSize / 2
+        for (bin in 0..half) {
+            val freq = bin.toDouble() * sampleRate / fftSize
+            // Tepi luar bawah 20 Hz (RANCANG-C3 §3): energi di bawah
+            // tepi pertama bukan milik pita mana pun.
+            if (freq < edges[0]) continue
+            var b = bands.size - 1
+            while (b > 0 && freq < edges[b]) b--
+            bands[b] += re[bin] * re[bin] + im[bin] * im[bin]
+        }
+        return bands
     }
 
     private fun readLogTail(): String {

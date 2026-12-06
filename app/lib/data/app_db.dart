@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:sqflite/sqflite.dart';
@@ -15,7 +16,7 @@ import '../services/waveform.dart';
 /// cadangan pra-migrasi wajib, kegagalan migrasi membuka cadangan, data pengguna tidak boleh hilang.
 class AppDb {
   static const dbName = 'clai.db';
-  static const schemaVersion = 9;
+  static const schemaVersion = 14;
   Database? _db;
   Future<Database>? _opening;
 
@@ -249,6 +250,137 @@ class AppDb {
         await d.execute('ALTER TABLE tracks ADD COLUMN artist_ids TEXT');
       }
     }
+    if (oldV < 10) {
+      // v10 (Ronde 8095, C1): skema cache per-format — tabel baru
+      // stream_formats + kolom format aditif di download_items.
+      // Migrasi murni aditif: baris lama utuh, kolom barunya NULL.
+      final b = d.batch();
+      _createF10Tables(b);
+      await b.commit(noResult: true);
+      final tables = await d.rawQuery(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='download_items'",
+      );
+      if (tables.isNotEmpty) {
+        final cols = await d.rawQuery('PRAGMA table_info(download_items)');
+        final names = cols.map((c) => c['name']).toSet();
+        if (!names.contains('itag')) {
+          await d.execute('ALTER TABLE download_items ADD COLUMN itag INTEGER');
+        }
+        if (!names.contains('codec')) {
+          await d.execute('ALTER TABLE download_items ADD COLUMN codec TEXT');
+        }
+        if (!names.contains('mime')) {
+          await d.execute('ALTER TABLE download_items ADD COLUMN mime TEXT');
+        }
+        if (!names.contains('format_bitrate')) {
+          await d.execute(
+              'ALTER TABLE download_items ADD COLUMN format_bitrate INTEGER');
+        }
+      }
+    }
+    if (oldV < 11) {
+      // v11 (Ronde 8103, C2): loudness menjadi bagian identitas
+      // format pemenang unduhan — dua kolom aditif di download_items
+      // (baris stream_formats kedaluwarsa ±6 jam & ter-prune;
+      // unduhan permanen, jadi normalisasinya butuh rumah permanen).
+      // Migrasi murni aditif: baris lama utuh, kolom barunya NULL
+      // (unduhan lama tidak dinormalisasi sampai diresolusi ulang —
+      // jujur absen, bukan nilai tebakan).
+      final tables = await d.rawQuery(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='download_items'",
+      );
+      if (tables.isNotEmpty) {
+        final cols = await d.rawQuery('PRAGMA table_info(download_items)');
+        final names = cols.map((c) => c['name']).toSet();
+        if (!names.contains('loudness_db')) {
+          await d.execute(
+              'ALTER TABLE download_items ADD COLUMN loudness_db REAL');
+        }
+        if (!names.contains('perceptual_loudness_db')) {
+          await d.execute(
+              'ALTER TABLE download_items ADD COLUMN perceptual_loudness_db REAL');
+        }
+      }
+      // Pembersihan SATU-KALI track_gains basi (utang audit
+      // 2026-11-07, bukti-kresek-2 butir T4 — obat yang diresepkan
+      // audit sendiri: "kosongkan track_gains sekali agar semua
+      // gain diukur ulang oleh kode yang sudah benar"). Nilai lama
+      // bias (akumulasi kode lama tercampur lintas trek dalam satu
+      // sesi) dan tabelnya tanpa versi/invalidasi. Blok migrasi
+      // berjalan tepat sekali per perangkat; sesudah ini hanya
+      // berkas lokal yang diukur ulang oleh estimator (Ronde 8103:
+      // trek katalog memakai metadata, tidak pernah menulis tabel
+      // ini lagi).
+      final gainTables = await d.rawQuery(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='track_gains'",
+      );
+      if (gainTables.isNotEmpty) {
+        await d.execute('DELETE FROM track_gains');
+      }
+    }
+    if (oldV < 12) {
+      // v12 (Ronde C4, Potong Hening + Teach-Once): dua tabel baru —
+      // analisis hening per trek (jendela int8 dB per 100 ms + sidik
+      // berkas) dan ajaran potong pengguna. Migrasi murni aditif:
+      // baris lama utuh, tanpa kolom yang diubah.
+      final b = d.batch();
+      _createF12Tables(b);
+      await b.commit(noResult: true);
+    }
+    if (oldV < 13) {
+      // v13 (Ronde C3, AutoEQ): satu tabel baru — kurva AutoEQ per
+      // trek (gain mB + frekuensi Hz sebagai JSON larik int, sidik
+      // berkas). Migrasi murni aditif: baris lama utuh, tanpa kolom
+      // yang diubah.
+      final b = d.batch();
+      _createF13Tables(b);
+      await b.commit(noResult: true);
+    }
+    if (oldV < 14) {
+      // v14 (Perbaikan C3-1): invalidasi cache AutoEQ. Kurva yang
+      // dihitung kandidat 8110 memakai matematika cacat (jepit
+      // langit-langit 0 dB pada bandDb di natif meratakan level
+      // relatif antar pita), jadi seluruh baris track_autoeq dibuang
+      // agar dihitung ulang. track_autoeq adalah CACHE murni — selalu
+      // bisa dihitung ulang dari berkas; tabel & baris lain utuh.
+      // Tabel pasti ada di titik ini: dari v13 memang sudah ada, dan
+      // dari <13 baru dibuat oleh blok v13 tepat di atas.
+      await d.execute('DELETE FROM track_autoeq');
+    }
+  }
+
+  /// Tabel AutoEQ (v13) — dipakai jalur buat-baru & migrasi v12→v13.
+  static void _createF13Tables(Batch b) {
+    b.execute('''CREATE TABLE IF NOT EXISTS track_autoeq (
+      provider_id TEXT, provider_track_id TEXT,
+      gains_mb TEXT, freqs_hz TEXT,
+      file_size INTEGER, file_mtime INTEGER, computed_at INTEGER,
+      PRIMARY KEY (provider_id, provider_track_id))''');
+  }
+
+  /// Tabel Potong Hening + Teach-Once (v12) — dipakai jalur buat-baru
+  /// & migrasi v11→v12.
+  static void _createF12Tables(Batch b) {
+    b.execute('''CREATE TABLE IF NOT EXISTS track_silence (
+      provider_id TEXT, provider_track_id TEXT,
+      duration_ms INTEGER, windows BLOB, file_size INTEGER,
+      file_mtime INTEGER, analyzed_at INTEGER,
+      PRIMARY KEY (provider_id, provider_track_id))''');
+    b.execute('''CREATE TABLE IF NOT EXISTS track_teachings (
+      provider_id TEXT, provider_track_id TEXT,
+      mode TEXT, regions_json TEXT, updated_at INTEGER,
+      PRIMARY KEY (provider_id, provider_track_id))''');
+  }
+
+  /// Tabel skema per-format (v10) — dipakai jalur buat-baru & migrasi v9→v10.
+  static void _createF10Tables(Batch b) {
+    b.execute('''CREATE TABLE IF NOT EXISTS stream_formats (
+      provider_id TEXT NOT NULL, provider_track_id TEXT NOT NULL,
+      itag INTEGER NOT NULL,
+      codec TEXT, mime TEXT, bitrate INTEGER, sample_rate INTEGER,
+      content_length INTEGER, loudness_db REAL, perceptual_loudness_db REAL,
+      resolved_url TEXT, expires_at INTEGER, updated_at INTEGER NOT NULL,
+      PRIMARY KEY (provider_id, provider_track_id, itag))''');
   }
 
   /// Tabel Ruang Kendali Selera (v7) — dipakai jalur buat-baru & migrasi v6→v7.
@@ -395,7 +527,12 @@ class AppDb {
     b.execute('''CREATE TABLE download_items (
       provider_id TEXT NOT NULL, provider_track_id TEXT NOT NULL, status TEXT NOT NULL,
       bytes_total INTEGER, bytes_done INTEGER NOT NULL DEFAULT 0, local_path TEXT, checksum TEXT,
-      quality TEXT NOT NULL, PRIMARY KEY (provider_id, provider_track_id))''');
+      quality TEXT NOT NULL, itag INTEGER, codec TEXT, mime TEXT, format_bitrate INTEGER,
+      loudness_db REAL, perceptual_loudness_db REAL,
+      PRIMARY KEY (provider_id, provider_track_id))''');
+    _createF12Tables(b);
+    _createF13Tables(b);
+    _createF10Tables(b);
     _createF2Tables(b);
     _createF3Tables(b);
     _createF4Tables(b);
@@ -1115,6 +1252,12 @@ class AppDb {
     String? localPath,
     String? checksum,
     required String quality,
+    int? itag,
+    String? codec,
+    String? mime,
+    int? formatBitrate,
+    double? loudnessDb,
+    double? perceptualLoudnessDb,
   }) async {
     final d = await db;
     await d.insert('download_items', {
@@ -1126,7 +1269,35 @@ class AppDb {
       'local_path': localPath,
       'checksum': checksum,
       'quality': quality,
+      'itag': itag,
+      'codec': codec,
+      'mime': mime,
+      'format_bitrate': formatBitrate,
+      'loudness_db': loudnessDb,
+      'perceptual_loudness_db': perceptualLoudnessDb,
     }, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  /// Metadata kenyaringan yang tercatat untuk unduhan [k] (Ronde
+  /// 8103, C2): rumah permanen normalisasi unduhan. Null bila baris
+  /// unduhan tidak ada atau kedua kolomnya kosong (unduhan lama
+  /// pra-8103, atau resolusi pemenangnya tak membawa metadata).
+  Future<({double? loudnessDb, double? perceptualLoudnessDb})?>
+      downloadLoudness(TrackKey k) async {
+    final d = await db;
+    final rows = await d.query(
+      'download_items',
+      columns: ['loudness_db', 'perceptual_loudness_db'],
+      where: 'provider_id=? AND provider_track_id=?',
+      whereArgs: [k.providerId, k.id],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    final loudnessDb = (rows.first['loudness_db'] as num?)?.toDouble();
+    final perceptual =
+        (rows.first['perceptual_loudness_db'] as num?)?.toDouble();
+    if (loudnessDb == null && perceptual == null) return null;
+    return (loudnessDb: loudnessDb, perceptualLoudnessDb: perceptual);
   }
 
   Future<void> deleteDownloadItem(TrackKey k) async {
@@ -1389,11 +1560,52 @@ class AppDb {
     final r = rows.first;
     final exp = DateTime.fromMillisecondsSinceEpoch(r['expires_at'] as int);
     if (exp.isBefore(DateTime.now())) return null;
+    final mime = (r['mime'] as String?) ?? 'audio/mp4';
+    final url = r['resolved_url'] as String;
+    // Ronde 8096: skema stream_cache warisan tidak punya kolom codec.
+    // Identitas format entri ini tetap bisa dipulihkan TANPA tebakan:
+    // (1) baris lama (pra-C1) menyimpan mime PENUH ber-parameter codecs;
+    // (2) baris baru punya kembaran per-format di stream_formats dengan
+    // resolved_url yang sama persis. Bila keduanya absen, codec tetap
+    // null dan penanda kualitas aktual tidak tampil (jujur absen).
+    var codec = codecFromMime(mime);
+    StreamInfo? twin;
+    // Ronde 8103: baris kembar kini ditanya juga saat codec pulih
+    // dari mime — kenyaringan (C2) hanya hidup di baris per-format.
+    // Identitas (itag/sampleRate/contentLength) tetap hanya diadopsi
+    // pada keadaan lama (codec tak terbaca dari mime), persis
+    // semantik 8096; loudness diadopsi kapan pun kembar ada &
+    // belum kedaluwarsa, karena ia sifat trek pada URL yang sama.
+    final adoptIdentity = codec == null;
+    {
+      final rows2 = await d.query(
+        'stream_formats',
+        where: 'provider_id=? AND provider_track_id=? AND resolved_url=?',
+        whereArgs: [k.providerId, k.id, url],
+        limit: 1,
+      );
+      if (rows2.isNotEmpty) {
+        final cand = _streamFormatFromRow(rows2.first);
+        if (!cand.expiresAt.isBefore(DateTime.now())) {
+          twin = cand;
+          if (adoptIdentity) codec = cand.codec;
+        }
+      }
+    }
     return StreamInfo(
-      url: r['resolved_url'] as String,
-      mimeType: (r['mime'] as String?) ?? 'audio/mp4',
+      url: url,
+      mimeType: mime,
       bitrate: r['bitrate'] as int?,
       expiresAt: exp,
+      codec: codec,
+      itag: adoptIdentity ? twin?.itag : null,
+      sampleRate: adoptIdentity ? twin?.sampleRate : null,
+      contentLength: adoptIdentity ? twin?.contentLength : null,
+      // Ronde 8103 (C2): kenyaringan ikut dipulihkan dari baris
+      // kembar yang sama — sifat trek yang tercatat per-format,
+      // bukan tebakan (absen bila kembar tak membawanya).
+      loudnessDb: twin?.loudnessDb,
+      perceptualLoudnessDb: twin?.perceptualLoudnessDb,
     );
   }
 
@@ -1407,11 +1619,90 @@ class AppDb {
       'bitrate': s.bitrate,
       'expires_at': s.expiresAt.millisecondsSinceEpoch,
     }, conflictAlgorithm: ConflictAlgorithm.replace);
+    if (s.itag != null) await cacheStreamFormat(k, s);
+  }
+
+  /// Upsert SATU baris format saja (Ronde 8095, C1) — tidak menyentuh
+  /// slot `stream_cache` warisan. No-op bila itag null.
+  Future<void> cacheStreamFormat(TrackKey k, StreamInfo s) async {
+    final itag = s.itag;
+    if (itag == null) return;
+    final d = await db;
+    await d.insert('stream_formats', {
+      'provider_id': k.providerId,
+      'provider_track_id': k.id,
+      'itag': itag,
+      'codec': s.codec,
+      'mime': s.mimeType,
+      'bitrate': s.bitrate,
+      'sample_rate': s.sampleRate,
+      'content_length': s.contentLength,
+      'loudness_db': s.loudnessDb,
+      'perceptual_loudness_db': s.perceptualLoudnessDb,
+      'resolved_url': s.url,
+      'expires_at': s.expiresAt.millisecondsSinceEpoch,
+      'updated_at': DateTime.now().millisecondsSinceEpoch,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  StreamInfo _streamFormatFromRow(Map<String, Object?> r) => StreamInfo(
+        url: r['resolved_url'] as String,
+        mimeType: (r['mime'] as String?) ?? 'audio/mp4',
+        bitrate: r['bitrate'] as int?,
+        expiresAt:
+            DateTime.fromMillisecondsSinceEpoch(r['expires_at'] as int),
+        itag: r['itag'] as int?,
+        codec: r['codec'] as String?,
+        sampleRate: r['sample_rate'] as int?,
+        contentLength: r['content_length'] as int?,
+        loudnessDb: (r['loudness_db'] as num?)?.toDouble(),
+        perceptualLoudnessDb:
+            (r['perceptual_loudness_db'] as num?)?.toDouble(),
+      );
+
+  /// Baca satu entri format; kedaluwarsa ditolak. userAgent null.
+  Future<StreamInfo?> cachedStreamFormat(TrackKey k, int itag) async {
+    final d = await db;
+    final rows = await d.query(
+      'stream_formats',
+      where: 'provider_id=? AND provider_track_id=? AND itag=?',
+      whereArgs: [k.providerId, k.id, itag],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    final r = rows.first;
+    final exp = r['expires_at'] as int?;
+    if (exp == null) return null;
+    if (DateTime.fromMillisecondsSinceEpoch(exp).isBefore(DateTime.now())) {
+      return null;
+    }
+    if (r['resolved_url'] == null) return null;
+    return _streamFormatFromRow(r);
+  }
+
+  /// Semua entri format trek yang belum kedaluwarsa.
+  Future<List<StreamInfo>> cachedStreamFormats(TrackKey k) async {
+    final d = await db;
+    final rows = await d.query(
+      'stream_formats',
+      where: 'provider_id=? AND provider_track_id=?',
+      whereArgs: [k.providerId, k.id],
+    );
+    final now = DateTime.now();
+    return [
+      for (final r in rows)
+        if (r['expires_at'] is int &&
+            r['resolved_url'] != null &&
+            !DateTime.fromMillisecondsSinceEpoch(r['expires_at'] as int)
+                .isBefore(now))
+          _streamFormatFromRow(r),
+    ];
   }
 
   Future<void> clearStreamCache() async {
     final d = await db;
     await d.delete('stream_cache');
+    await d.delete('stream_formats');
   }
 
   /// Buang entri cache SATU trek (refresh proaktif D-08 & pemulihan L-10
@@ -1420,6 +1711,11 @@ class AppDb {
     final d = await db;
     await d.delete(
       'stream_cache',
+      where: 'provider_id=? AND provider_track_id=?',
+      whereArgs: [k.providerId, k.id],
+    );
+    await d.delete(
+      'stream_formats',
       where: 'provider_id=? AND provider_track_id=?',
       whereArgs: [k.providerId, k.id],
     );
@@ -1453,6 +1749,158 @@ class AppDb {
       'value_json': jsonEncode(value),
       'schema_v': 1,
     }, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  // ---------- potong hening + ajaran (Ronde C4, skema v12) ----------
+  Future<
+      ({
+        int? durationMs,
+        Uint8List windows,
+        int? fileSize,
+        int? fileMtime,
+        int? analyzedAt
+      })?> trackSilence(TrackKey k) async {
+    final d = await db;
+    final rows = await d.query(
+      'track_silence',
+      where: 'provider_id=? AND provider_track_id=?',
+      whereArgs: [k.providerId, k.id],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    final r = rows.first;
+    final w = r['windows'];
+    return (
+      durationMs: (r['duration_ms'] as num?)?.toInt(),
+      windows: w is Uint8List
+          ? w
+          : Uint8List.fromList((w as List?)?.cast<int>() ?? const []),
+      fileSize: (r['file_size'] as num?)?.toInt(),
+      fileMtime: (r['file_mtime'] as num?)?.toInt(),
+      analyzedAt: (r['analyzed_at'] as num?)?.toInt(),
+    );
+  }
+
+  Future<void> saveTrackSilence(
+    TrackKey k, {
+    required int durationMs,
+    required Uint8List windows,
+    required int fileSize,
+    required int fileMtime,
+  }) async {
+    final d = await db;
+    await d.insert('track_silence', {
+      'provider_id': k.providerId,
+      'provider_track_id': k.id,
+      'duration_ms': durationMs,
+      'windows': windows,
+      'file_size': fileSize,
+      'file_mtime': fileMtime,
+      'analyzed_at': DateTime.now().millisecondsSinceEpoch,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  // ---------- AutoEQ (Ronde C3, skema v13) ----------
+  /// Kurva AutoEQ tersimpan untuk kunci trek; null bila belum ada.
+  /// [gainsMb]/[freqsHz] didekode dari JSON larik int; JSON rusak
+  /// dibaca sebagai daftar kosong (kurva dinilai tidak ada oleh
+  /// pemanggil — tidak pernah melempar ke jalur putar).
+  Future<
+      ({
+        List<int> gainsMb,
+        List<int> freqsHz,
+        int? fileSize,
+        int? fileMtime,
+        int? computedAt
+      })?> trackAutoEq(TrackKey k) async {
+    final d = await db;
+    final rows = await d.query(
+      'track_autoeq',
+      where: 'provider_id=? AND provider_track_id=?',
+      whereArgs: [k.providerId, k.id],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    final r = rows.first;
+    List<int> decodeInts(Object? v) {
+      if (v is! String || v.isEmpty) return const [];
+      try {
+        final raw = jsonDecode(v);
+        if (raw is! List) return const [];
+        return [for (final e in raw) (e as num).toInt()];
+      } catch (_) {
+        return const [];
+      }
+    }
+
+    return (
+      gainsMb: decodeInts(r['gains_mb']),
+      freqsHz: decodeInts(r['freqs_hz']),
+      fileSize: (r['file_size'] as num?)?.toInt(),
+      fileMtime: (r['file_mtime'] as num?)?.toInt(),
+      computedAt: (r['computed_at'] as num?)?.toInt(),
+    );
+  }
+
+  Future<void> saveTrackAutoEq(
+    TrackKey k, {
+    required List<int> gainsMb,
+    required List<int> freqsHz,
+    required int fileSize,
+    required int fileMtime,
+  }) async {
+    final d = await db;
+    await d.insert('track_autoeq', {
+      'provider_id': k.providerId,
+      'provider_track_id': k.id,
+      'gains_mb': jsonEncode(gainsMb),
+      'freqs_hz': jsonEncode(freqsHz),
+      'file_size': fileSize,
+      'file_mtime': fileMtime,
+      'computed_at': DateTime.now().millisecondsSinceEpoch,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  Future<({String mode, String? regionsJson, int updatedAt})?> trackTeaching(
+      TrackKey k) async {
+    final d = await db;
+    final rows = await d.query(
+      'track_teachings',
+      where: 'provider_id=? AND provider_track_id=?',
+      whereArgs: [k.providerId, k.id],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    final r = rows.first;
+    return (
+      mode: r['mode'] as String? ?? '',
+      regionsJson: r['regions_json'] as String?,
+      updatedAt: (r['updated_at'] as num?)?.toInt() ?? 0,
+    );
+  }
+
+  Future<void> saveTrackTeaching(
+    TrackKey k, {
+    required String mode,
+    String? regionsJson,
+  }) async {
+    final d = await db;
+    await d.insert('track_teachings', {
+      'provider_id': k.providerId,
+      'provider_track_id': k.id,
+      'mode': mode,
+      'regions_json': regionsJson,
+      'updated_at': DateTime.now().millisecondsSinceEpoch,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  Future<void> deleteTrackTeaching(TrackKey k) async {
+    final d = await db;
+    await d.delete(
+      'track_teachings',
+      where: 'provider_id=? AND provider_track_id=?',
+      whereArgs: [k.providerId, k.id],
+    );
   }
 
   // ---------- waveform ukur (Ronde Player B, skema v5) ----------
@@ -1633,6 +2081,12 @@ class AppDb {
     await d.delete('stream_cache', where: 'expires_at < ?', whereArgs: [nowMs]);
     await d.rawDelete('''DELETE FROM stream_cache WHERE rowid NOT IN
       (SELECT rowid FROM stream_cache ORDER BY expires_at DESC LIMIT 200)''');
+    // Ronde 8095 (C1): baris format kedaluwarsa ikut dibuang; plafon
+    // 400 baris menurut expires_at terbaru.
+    await d.delete('stream_formats',
+        where: 'expires_at < ?', whereArgs: [nowMs]);
+    await d.rawDelete('''DELETE FROM stream_formats WHERE rowid NOT IN
+      (SELECT rowid FROM stream_formats ORDER BY expires_at DESC LIMIT 400)''');
     if (historyDays >= 0) {
       final cutoff = nowMs - historyDays * 86400000;
       await d.delete(

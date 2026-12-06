@@ -95,8 +95,13 @@ void main() {
       // _Superseded) + pasca-pasang (kembali tanpa play). stillWanted
       // membaca arah sebaliknya (gen == _playGen) di dalam closure
       // resolusi.
-      expect(count(build, 'gen != _playGen'), 3,
-          reason: 'loop F2 + titik komit + pasca-pasang');
+      // Ronde 8098: penjaga ke-EMPAT disengaja — gerbang penyiap
+      // coba-ulang adaptif segar menolak bekerja untuk pembangunan
+      // yang sudah kalah generasi (cache trek kepala tidak dibuang
+      // atas nama pekerjaan yang sudah mati).
+      expect(count(build, 'gen != _playGen'), 4,
+          reason: 'loop F2 + titik komit + pasca-pasang + gerbang '
+              'penyiap coba-ulang 8098');
       expect(count(build, 'gen == _playGen'), greaterThanOrEqualTo(1),
           reason: 'closure stillWanted membaca generasi berjalan');
     });
@@ -231,37 +236,35 @@ void main() {
               'setiap situs panggil wajib meneruskan generasi (klaim baru '
               'atau generasi berjalan) — panggilan polos menghidupkan lagi '
               'penyakit sentak-balik 8057');
-      expect(count(src, '_rebuildTail(gen:'), 6,
-          reason: 'enam situs panggil: lanjut otomatis, sinkron '
-              'mutasi, Berikutnya ×2, pemulihan galat ×2');
+      expect(count(src, '_rebuildTail(gen:'), 4,
+          reason: 'empat situs panggil: lanjut otomatis, sinkron '
+              'mutasi, pemulihan galat ×2 (B-02 memindahkan skipToNext '
+              'ke takeNextForCrossfade + _buildOrNotify)');
     });
   });
 
   group('situs _rebuildTail per peran (Ronde 8057)', () {
     test(
-        'skipToNext: klaim generasi baru, firstOnly + perluasan (F1 '
-        'Ronde 8092 menggantikan kontrak 8057), seek berpenjaga', () {
+        'skipToNext: klaim generasi baru, sinkron takeNextForCrossfade + '
+        '_buildOrNotify firstOnly pada cabang !hasNext (B-02)', () {
       final body = bodyBetween('Future<void> skipToNext() async',
           'Future<void> skipToPrevious() async');
       expect(count(body, '++_playGen'), 1,
           reason: 'Berikutnya = perintah manual: tepat satu klaim');
-      expect(body.indexOf('final gen = ++_playGen;'),
-          lessThan(body.indexOf('_rebuildTail(gen: gen, firstOnly: true)')),
-          reason: 'klaim mendahului kedua bangun ekor');
-      expect(count(body, '_rebuildTail(gen: gen, firstOnly: true)'), 2,
-          reason: 'kedua cabang bangun (antrean ada + sesudah isi ulang)');
-      // Ronde 8092 (F1): kontrak 8057 "tanpa firstOnly" DICABUT oleh
-      // perintah F1 — harga skip disamakan dengan jumpTo/playTracks:
-      // bangun 1 trek ketat, lalu perluasan mematerialkan trek
-      // berikutnya SEBELUM seekToNext (perluasan diawait di cabang
-      // ini, berbeda dari jumpTo yang unawaited).
-      expect(count(body, 'await _extendSourceToQueue(gen: gen);'), 2,
-          reason: 'perluasan bergenerasi mengikuti kedua bangun firstOnly');
-      expect(count(body, 'if (await _rebuildTail(gen: gen, firstOnly: true))'),
-          2,
-          reason:
-              'seekToNext hanya bila bangun terkomit; yang dikalahkan tidak '
-              'boleh seek di atas sumber milik perintah lain');
+      final claimAt = body.indexOf('final gen = ++_playGen;');
+      final takeAt =
+          body.indexOf('engine.takeNextForCrossfade(manualSkip: true)');
+      final buildAt = body.indexOf('_buildOrNotify(');
+      expect(claimAt, greaterThanOrEqualTo(0));
+      expect(takeAt, greaterThan(claimAt),
+          reason: 'klaim mendahului pemajuan mesin sinkron');
+      expect(buildAt, greaterThan(takeAt),
+          reason: 'bangun langsung di target sesudah mesin maju sinkron');
+      final buildWindow = body.substring(buildAt, buildAt + 240);
+      expect(buildWindow, contains('gen: gen'));
+      expect(buildWindow, contains('firstOnly: true'));
+      expect(buildWindow, contains('userCommand: true'));
+      expect(body, contains('unawaited(_extendSourceToQueue(gen: gen));'));
     });
 
     test('_advanceIntoContinuation: generasi berjalan, tanpa klaim/firstOnly',

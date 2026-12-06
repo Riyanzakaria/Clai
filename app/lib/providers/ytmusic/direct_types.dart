@@ -107,6 +107,7 @@ class DirectFormat {
   final String mime;
   final int? bitrate;
   final int? contentLength;
+  final int? sampleRate;
   final String? directUrl; // memori saja
   final String? cipherS; // memori saja
   final String cipherSp;
@@ -116,6 +117,7 @@ class DirectFormat {
     required this.mime,
     this.bitrate,
     this.contentLength,
+    this.sampleRate,
     this.directUrl,
     this.cipherS,
     this.cipherSp = 'signature',
@@ -134,12 +136,20 @@ class DirectResolveData {
 
   /// Masa berlaku streamingData (detik) — dasar kedaluwarsa StreamInfo.
   final int expiresInSeconds;
+
+  /// Metadata kenyaringan trek dari respons yang sama (Ronde 8103,
+  /// C2): sifat trek, bukan format — satu nilai untuk semua format
+  /// hasil resolusi ini. Null bila respons tak membawanya.
+  final double? loudnessDb;
+  final double? perceptualLoudnessDb;
   const DirectResolveData({
     this.playability = '-',
     this.reason = '',
     this.error,
     this.formats = const [],
     this.expiresInSeconds = 21600,
+    this.loudnessDb,
+    this.perceptualLoudnessDb,
   });
 }
 

@@ -313,7 +313,7 @@ void main() {
       final db = AppDb();
       final d = await db.openAt(':memory:');
       expect(await d.getVersion(), AppDb.schemaVersion);
-      expect(AppDb.schemaVersion, 9);
+      expect(AppDb.schemaVersion, 14);
       final tracks = [for (var i = 0; i < 20; i++) t('v$i')];
       final e = QueueEngine()..shuffle = ShuffleMode.pure;
       e.playContext(

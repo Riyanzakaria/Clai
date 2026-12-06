@@ -279,7 +279,7 @@ void main() {
         reason: 'setSmartShuffle wajib menerbitkan status',
       );
       expect(
-        bodyOf('Future<void> _restoreSession', 4200),
+        bodyOf('Future<void> _restoreSession', 4600),
         contains('syncShuffleState();'),
         reason: 'pemulihan sesi wajib menerbitkan status',
       );

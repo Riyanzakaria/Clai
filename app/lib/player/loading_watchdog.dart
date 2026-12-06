@@ -8,13 +8,23 @@
 /// sekali pada 1,5 dtk. Trek tujuan yang alirannya tidak pernah
 /// mencapai `ready` dapat menggantung selamanya tanpa pemulihan.
 ///
-/// Aturan: tembak TEPAT SEKALI per episode bila playing menyala,
-/// keadaan proses loading/buffering, DAN tidak ada kemajuan — posisi
+/// Aturan: tembak TEPAT SEKALI per episode bila sesi berniat trek
+/// ini berbunyi (intentToPlay), muatnya sedang diperjuangkan
+/// (loading/buffering pada pemain ATAU sumber trek berjalan belum
+/// terkomit — dipasok handler), DAN tidak ada kemajuan — posisi
 /// DAN posisi buffer sama-sama tidak berubah — selama
 /// [loadingThreshold]. Kemajuan apa pun (posisi ATAU buffer bergerak)
-/// mereset episode; keluar dari keadaan (tidak playing, atau proses
-/// bukan loading/buffering) juga mereset. Loading yang lambat tetapi
+/// mereset episode; keluar dari keadaan (niat mati, atau muat
+/// selesai) juga mereset. Loading yang lambat tetapi
 /// buffer/posisinya masih maju TIDAK pernah menembak.
+///
+/// Ronde Niat-Putar: umpan digerakkan
+/// niat-putar, bukan status playing mentah — pada badai yang mulai
+/// dari keadaan jeda pemain tidak pernah mencapai playing=true
+/// (sumber belum terkomit) sehingga kontrak lama (playing menyala)
+/// membuat fail-fast tak pernah menembak (terbukti bangku 8111:
+/// badai dari jeda menyerah ±285 dtk). Semantik niat lahir/mati
+/// diatur handler (_notePlayIntent dan pintu-pintu jeda).
 ///
 /// Ronde 8092 D1 (R5): tahapan diperluas — sesudah [LoadingStage.fire]
 /// pertama, episode yang SAMA yang berlanjut TANPA kemajuan selama
@@ -25,6 +35,11 @@ enum LoadingStage { none, fire, escalated }
 
 class LoadingWatchdog {
   static const loadingThreshold = Duration(seconds: 25);
+
+  /// Ronde Bedah Sesi: ambang fail-fast bila jaringan
+  /// terbukti dicurigai (penolakan/kegagalan tangga segar pada trek
+  /// daring) — dipakai untuk fire DAN eskalasi.
+  static const suspectThreshold = Duration(seconds: 6);
 
   int? _lastPositionMs;
   int? _lastBufferedMs;
@@ -46,13 +61,22 @@ class LoadingWatchdog {
   /// [LoadingStage.escalated] tepat sekali pada ambang kedua (episode
   /// berakhir saat ada kemajuan atau keadaan berubah).
   LoadingStage feed({
-    required bool playing,
+    // Ronde Niat-Putar: dulu `playing`
+    // (status mentah pemain). Kini niat sesi — pemain boleh belum
+    // berbunyi selama sesi menghendaki trek ini berbunyi dan
+    // muatnya sedang diperjuangkan (lihat RANCANG-NIAT).
+    required bool intentToPlay,
     required bool loadingOrBuffering,
     required int positionMs,
     required int bufferedPositionMs,
     required DateTime now,
+    // Ronde Bedah Sesi: dinilai per tik — episode
+    // yang sedang berjalan memendek di tengah jalan begitu
+    // penolakan jaringan terbukti tiba.
+    bool networkSuspect = false,
   }) {
-    if (!playing || !loadingOrBuffering) {
+    final threshold = networkSuspect ? suspectThreshold : loadingThreshold;
+    if (!intentToPlay || !loadingOrBuffering) {
       _lastPositionMs = positionMs;
       _lastBufferedMs = bufferedPositionMs;
       _lastAdvanceAt = now;
@@ -74,7 +98,7 @@ class LoadingWatchdog {
     }
     if (!_firedForEpisode) {
       final since = _lastAdvanceAt;
-      if (since != null && now.difference(since) > loadingThreshold) {
+      if (since != null && now.difference(since) > threshold) {
         _firedForEpisode = true;
         _firedAt = now;
         return LoadingStage.fire;
@@ -85,7 +109,7 @@ class LoadingWatchdog {
     // tanpa kemajuan selama satu ambang lagi sesudah fire pertama.
     if (!_escalatedForEpisode) {
       final firedAt = _firedAt;
-      if (firedAt != null && now.difference(firedAt) > loadingThreshold) {
+      if (firedAt != null && now.difference(firedAt) > threshold) {
         _escalatedForEpisode = true;
         return LoadingStage.escalated;
       }
@@ -112,8 +136,7 @@ bool loadProgressStalled({
   required bool loadingOrBuffering,
   required int positionMs,
   required int positionAtJumpMs,
-}) =>
-    keyAtTarget && loadingOrBuffering && positionMs <= positionAtJumpMs;
+}) => keyAtTarget && loadingOrBuffering && positionMs <= positionAtJumpMs;
 
 /// Target verifikasi lompatan yang DAPAT DIGANTI (Ronde 8092, F3) —
 /// logika murni penjadwalan `_verifyAdvance`.
@@ -182,5 +205,69 @@ class AdvanceVerifyTarget {
     lastAttemptAt = null;
     positionAtJumpMs = null;
     loadRearmed = false;
+  }
+}
+
+/// Jam upaya murni untuk fase bangun-sumber / tangga: melacak umur upaya trek berjalan dan kapan peristiwa
+/// teramati terakhir tiba, serta memaku pasangan posisi/buffer awal
+/// upaya agar guncangan pemasangan per anak tangga tidak mereset jangkar
+/// episode [LoadingWatchdog]. Tidak mengenal IO dan tidak mengenal
+/// ambang — seluruh penilaian ambang milik handler.
+class AttemptClock {
+  String? key;
+  DateTime? startedAt;
+  DateTime? lastEventAt;
+  int pinnedPositionMs = 0;
+  int pinnedBufferedMs = 0;
+
+  bool get isActive => key != null;
+
+  /// Mulai jam untuk [newKey], atau catat peristiwa saja bila kunci sama
+  /// masih aktif (satu upaya per kunci per episode: bangun-ulang trek
+  /// yang sama mempertahankan [startedAt] dan pasangan terpaku).
+  void start(
+    String newKey,
+    DateTime now, {
+    int positionMs = 0,
+    int bufferedPositionMs = 0,
+  }) {
+    if (!isActive || newKey != key) {
+      key = newKey;
+      startedAt = now;
+      lastEventAt = now;
+      pinnedPositionMs = positionMs;
+      pinnedBufferedMs = bufferedPositionMs;
+      return;
+    }
+    event(now);
+  }
+
+  /// Catat peristiwa teramati baru pada upaya berjalan; no-op bila mati.
+  void event(DateTime now) {
+    if (!isActive) return;
+    lastEventAt = now;
+  }
+
+  /// Hentikan jam dan bersihkan seluruh keadaannya.
+  void stop() {
+    key = null;
+    startedAt = null;
+    lastEventAt = null;
+    pinnedPositionMs = 0;
+    pinnedBufferedMs = 0;
+  }
+
+  /// Lama keheningan sejak peristiwa terakhir; null bila tak aktif.
+  Duration? silence(DateTime now) {
+    final at = lastEventAt;
+    if (!isActive || at == null) return null;
+    return now.difference(at);
+  }
+
+  /// Umur total upaya sejak mulai; null bila tak aktif.
+  Duration? age(DateTime now) {
+    final at = startedAt;
+    if (!isActive || at == null) return null;
+    return now.difference(at);
   }
 }

@@ -209,7 +209,6 @@ void main() {
                 initialPlaybackState: PlaybackState(
                     playing: false,
                     processingState: AudioProcessingState.ready),
-                bitrateKbps: 144,
                 waveformData: wave,
                 onClose: () {},
                 onMore: () {},
@@ -276,10 +275,13 @@ void main() {
       expect(icon(ClaiIcons.play), findsOneWidget);
       expect(icon(ClaiIcons.next), findsOneWidget);
       expect(icon(ClaiIcons.repeat), findsOneWidget);
-      // Baris waktu + slot status jujur.
+      // Baris waktu: posisi kiri · sisa kanan. Slot bitrate D-18
+      // DICABUT Ronde 8097 (keputusan pemilik) — tidak ada angka
+      // bitrate kedua di baris waktu dalam keadaan apa pun.
       expect(find.text('1:24'), findsOneWidget);
       expect(find.text('-2:23'), findsOneWidget);
-      expect(find.text(l10n.playerBitrate(144)), findsOneWidget);
+      expect(find.text(l10n.playerBitrate(144)), findsNothing);
+      expect(find.textContaining('kbps'), findsNothing);
       // Bilah dok berlabel: empat fungsi nyata.
       expect(find.text(l10n.playerLyrics), findsOneWidget);
       expect(find.text(l10n.queueTitle), findsOneWidget);

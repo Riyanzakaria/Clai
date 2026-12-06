@@ -12,6 +12,7 @@ import '../data/app_db.dart';
 import '../domain/models.dart';
 import '../player/load_ladder.dart';
 import '../providers/music_provider.dart';
+import 'observability.dart';
 
 /// Status unduhan. Serialisasi DB memakai kosakata Blueprint 2.x
 /// (Sapuan D-14): queued | running | paused | done | error | corrupt.
@@ -46,6 +47,12 @@ class DownloadItemState {
   final String? localPath;
   final String quality;
   final String? error;
+
+  /// Format aktual berkas terunduh (C1: dicatat dari StreamInfo
+  /// pemenang; Ronde 8096: bahan penanda kualitas Player). Null bila
+  /// tidak tercatat (unduhan pra-C1 dsb.).
+  final String? codec;
+  final int? formatBitrate;
   const DownloadItemState({
     required this.track,
     required this.status,
@@ -54,6 +61,8 @@ class DownloadItemState {
     this.localPath,
     required this.quality,
     this.error,
+    this.codec,
+    this.formatBitrate,
   });
 
   DownloadItemState copyWith({
@@ -62,6 +71,8 @@ class DownloadItemState {
     int? bytesDone,
     String? localPath,
     String? error,
+    String? codec,
+    int? formatBitrate,
   }) =>
       DownloadItemState(
         track: track,
@@ -71,6 +82,8 @@ class DownloadItemState {
         localPath: localPath ?? this.localPath,
         quality: quality,
         error: error ?? this.error,
+        codec: codec ?? this.codec,
+        formatBitrate: formatBitrate ?? this.formatBitrate,
       );
 }
 
@@ -121,6 +134,299 @@ String downloadFileName(TrackKey k, String ext) {
   return '${k.providerId}_$safeId.$ext';
 }
 
+/// Mesin ambil berkas per segmen Range (Ronde 8101; rancangan
+/// terkunci di builds/bukti-ronde-8101/RANCANG-8101.md).
+///
+/// Penyakit yang diobati: pengambil lama membuka SATU koneksi
+/// streaming untuk seluruh berkas; URL DIRECT sumber menjepit laju
+/// koneksi yang berumur panjang, sehingga unduhan merayap sampai
+/// pengguna menekan jeda→lanjut (yang diam-diam membuat koneksi
+/// baru). Kini setiap permintaan dibatasi satu jendela segmen
+/// (bawaan 512 KiB — di bawah batas ±1 MiB per permintaan yang
+/// dikenal dari sebagian keluarga URL anonim), jadi tidak ada
+/// koneksi yang sempat tua.
+///
+/// Semantik terkunci (RANCANG §§2–7):
+/// - Segmen adalah jendela Range dari byte persis terakhir yang
+///   tertulis; byte parsial segmen DIPELIHARA — ulang/jeda/resume
+///   melanjutkan dari byte persis itu, tidak pernah dari awal
+///   segmen.
+/// - Total ditemukan dari Content-Range respons 206 pertama
+///   (petunjuk awal: StreamInfo.contentLength).
+/// - Respons 200 pada permintaan PERTAMA = server mengabaikan
+///   Range → pengambilan gugur ke aliran-tunggal untuk kandidat
+///   itu (badan utuh dari byte 0, perilaku lama). 200 pada
+///   permintaan lanjutan = kegagalan segmen (tidak bisa disambung
+///   tanpa korupsi).
+/// - Per segmen maks [maxSegmentAttempts] percobaan gagal
+///   berturutan; habis → resolusi segar lewat refreshInfo
+///   (Ronde 8102: refreshInfo kini SUNGGUH segar — melewati
+///   cache — dan anggarannya ATURAN PEROLEHAN: penyegaran
+///   pertama selalu diizinkan; berikutnya hanya bila sejak
+///   penyegaran terakhir sekurang-kurangnya satu segmen
+///   TUNTAS; topi keras [maxRefreshes] per pengambilan.
+///   Habis → DioException dilempar (kandidat gugur, `_run`
+///   yang menilai kandidat berikutnya). Penyegaran yang tak
+///   diikuti segmen tuntas tak pernah memperoleh berikutnya,
+///   jadi putaran resolusi tak berujung mustahil secara
+///   konstruksi.
+/// - Pembatalan (CancelToken) bukan kegagalan: tidak dihitung,
+///   tidak memicu ulang/refresh.
+class SegmentedFetcher {
+  static const int defaultSegmentSizeBytes = 512 * 1024;
+  static const int defaultMaxSegmentAttempts = 3;
+
+  /// Topi keras resolusi segar per pengambilan kandidat
+  /// (Ronde 8102): cukup untuk ±12 MiB berkas pada kemajuan
+  /// minimum satu segmen (512 KiB) per penyegaran, dan tetap
+  /// terhingga secara konstruksi.
+  static const int defaultMaxRefreshes = 24;
+
+  final Dio dio;
+  final int segmentSizeBytes;
+  final int maxSegmentAttempts;
+  final int maxRefreshes;
+  final List<Duration> retryDelays;
+
+  SegmentedFetcher({
+    Dio? dio,
+    this.segmentSizeBytes = defaultSegmentSizeBytes,
+    this.maxSegmentAttempts = defaultMaxSegmentAttempts,
+    this.maxRefreshes = defaultMaxRefreshes,
+    this.retryDelays = const [
+      Duration(milliseconds: 250),
+      Duration(milliseconds: 750),
+    ],
+  }) : dio = dio ?? Dio();
+
+  static final RegExp _contentRangeRe =
+      RegExp(r'^bytes (\d+)-(\d+)/(\d+|\*)$');
+
+  /// Buang badan respons tanpa menulisnya (respons yang tak bisa
+  /// dipakai): langganan dibatalkan agar koneksi lepas segera.
+  Future<void> _discardBody(Response<ResponseBody> resp) async {
+    try {
+      final sub = resp.data?.stream.listen((_) {});
+      await sub?.cancel();
+    } catch (_) {/* badan sudah tertutup: tak ada yang dibuang */}
+  }
+
+  /// Ambil berkas utuh dari [info] ke [path], lanjut dari
+  /// [resumeFrom] (byte berkas sebagian yang konsisten — dinilai
+  /// pemanggil lewat `_partialSize`). [onProgress] dipanggil per
+  /// potongan tertulis dengan (byte selesai, total bila diketahui).
+  /// Mengembalikan ukuran akhir + info pemenang aktual (info hasil
+  /// resolusi segar bila refresh terjadi).
+  Future<({int size, StreamInfo info})> fetch({
+    required StreamInfo info,
+    required Future<StreamInfo?> Function() refreshInfo,
+    required String path,
+    required int resumeFrom,
+    required CancelToken token,
+    required void Function(int done, int? total) onProgress,
+  }) async {
+    var current = info;
+    var done = resumeFrom;
+    int? total = info.contentLength;
+    var totalFromContentRange = false;
+    var refreshesUsed = 0;
+    var segmentsCompleted = 0;
+    var segmentsAtLastRefresh = 0;
+    var failedAttempts = 0;
+    var awaitingFirstResponse = true;
+    RandomAccessFile? raf;
+
+    // Tulis [stream] sampai [done] mencapai [target] atau aliran
+    // menutup. Penulisan dipotong tepat di [target]: server yang
+    // mengirim melebihi rentang diminta tidak menggeser offset.
+    Future<void> consume(Stream<List<int>> stream, int target) async {
+      await for (final chunk in stream) {
+        var offset = 0;
+        while (offset < chunk.length && done < target) {
+          final room = target - done;
+          final rest = chunk.length - offset;
+          final take = rest < room ? rest : room;
+          await raf!.writeFrom(chunk, offset, offset + take);
+          offset += take;
+          done += take;
+          onProgress(done, total);
+        }
+        if (done >= target) break;
+      }
+    }
+
+    try {
+      while (total == null || done < total) {
+        if (token.isCancelled) {
+          throw DioException(
+            requestOptions: RequestOptions(path: current.url),
+            type: DioExceptionType.cancel,
+            message: 'pengambilan dibatalkan',
+          );
+        }
+        final windowEnd = total == null
+            ? done + segmentSizeBytes
+            : (done + segmentSizeBytes < total
+                ? done + segmentSizeBytes
+                : total);
+        try {
+          final resp = await dio.get<ResponseBody>(
+            current.url,
+            cancelToken: token,
+            options: Options(
+              responseType: ResponseType.stream,
+              headers: {
+                // Pasangan UA–URL info dihormati (jalur DIRECT-1).
+                ...LoadLadder.headersFor(current),
+                'Range': 'bytes=$done-${windowEnd - 1}',
+              },
+            ),
+          );
+          final status = resp.statusCode ?? 0;
+          if (status != 206) {
+            // 2xx bukan 206: badan adalah berkas utuh dari byte 0.
+            if (!awaitingFirstResponse) {
+              await _discardBody(resp);
+              throw DioException(
+                requestOptions: resp.requestOptions,
+                response: resp,
+                type: DioExceptionType.badResponse,
+                message: 'server mengabaikan Range di tengah pengambilan',
+              );
+            }
+            // Gugur aliran-tunggal (RANCANG §4): timpa dari nol dan
+            // konsumsi badan yang sudah terlanjur tiba ini — persis
+            // perilaku pengambil lama untuk server tanpa Range.
+            final cl = resp.headers.value('content-length');
+            total = cl == null ? null : int.tryParse(cl);
+            await raf?.close();
+            raf = await File(path).open(mode: FileMode.write);
+            done = 0;
+            onProgress(done, total);
+            await consume(resp.data!.stream, total ?? (1 << 62));
+            awaitingFirstResponse = false;
+            break;
+          }
+          // 206: Content-Range wajib cocok dengan posisi diminta.
+          final crRaw = resp.headers.value('content-range')?.trim() ?? '';
+          final m = _contentRangeRe.firstMatch(crRaw);
+          if (m == null || int.parse(m.group(1)!) != done) {
+            await _discardBody(resp);
+            throw DioException(
+              requestOptions: resp.requestOptions,
+              response: resp,
+              type: DioExceptionType.badResponse,
+              message: 'Content-Range tak cocok: "$crRaw"',
+            );
+          }
+          final crTotal = m.group(3)!;
+          if (crTotal != '*') {
+            total = int.parse(crTotal);
+            totalFromContentRange = true;
+          }
+          raf ??= await File(path).open(
+              mode: resumeFrom > 0 ? FileMode.append : FileMode.write);
+          awaitingFirstResponse = false;
+          // Ujung jendela efektif: total yang BARU diketahui dari
+          // Content-Range respons ini mengklem target (berkas bisa
+          // lebih kecil dari jendela yang diminta).
+          final knownTotal = total;
+          final segTarget = knownTotal == null
+              ? windowEnd
+              : (windowEnd < knownTotal ? windowEnd : knownTotal);
+          await consume(resp.data!.stream, segTarget);
+          if (done == segTarget) {
+            failedAttempts = 0; // jendela tuntas: anggaran segar
+            segmentsCompleted++;
+            continue;
+          }
+          // Aliran menutup sebelum ujung jendela.
+          if (total == null) {
+            total = done; // EOF sesungguhnya pada total tak diketahui
+            break;
+          }
+          throw DioException(
+            requestOptions: resp.requestOptions,
+            response: resp,
+            type: DioExceptionType.unknown,
+            message: 'aliran menutup prematur di byte $done dari $total',
+          );
+        } catch (e) {
+          if (e is FileSystemException) rethrow;
+          if (e is DioException && e.type == DioExceptionType.cancel) {
+            rethrow;
+          }
+          // Semua kegagalan lain pada percobaan ini — galat Dio,
+          // aliran putus dari lapisan HTTP mentah, respons tak sah
+          // yang dilempar di atas — adalah kegagalan segmen
+          // (RANCANG §5): hitung percobaan gagal berturutan; byte
+          // yang sudah tertulis tidak diminta ulang.
+          final failure = e is DioException
+              ? e
+              : DioException(
+                  requestOptions: RequestOptions(path: current.url),
+                  type: DioExceptionType.unknown,
+                  error: e,
+                  message: '$e',
+                );
+          failedAttempts++;
+          if (failedAttempts >= maxSegmentAttempts) {
+            // Anggaran penyegaran (Ronde 8102, RANCANG §§4.2/9.2 —
+            // aturan perolehan): penyegaran pertama selalu
+            // diizinkan; berikutnya hanya bila sejak penyegaran
+            // terakhir sekurang-kurangnya satu segmen TUNTAS
+            // (byte maju tanpa segmen tuntas — aliran terpotong
+            // di tengah jendela — tidak memperoleh apa pun).
+            // Topi keras membatasi totalnya; pengambilan selalu
+            // berakhir.
+            final earned = segmentsCompleted > segmentsAtLastRefresh;
+            if (refreshesUsed >= maxRefreshes ||
+                (refreshesUsed > 0 && !earned)) {
+              throw failure;
+            }
+            refreshesUsed++;
+            segmentsAtLastRefresh = segmentsCompleted;
+            StreamInfo? fresh;
+            try {
+              fresh = await refreshInfo();
+            } catch (_) {
+              fresh = null;
+            }
+            if (fresh == null) throw failure;
+            current = fresh;
+            // Total otoritatif dari Content-Range dipertahankan;
+            // petunjuk lama diganti petunjuk milik info segar.
+            if (!totalFromContentRange) {
+              total = fresh.contentLength ?? total;
+            }
+            failedAttempts = 0;
+          } else if (retryDelays.isNotEmpty) {
+            final idx = failedAttempts - 1;
+            final delay = retryDelays[
+                idx < retryDelays.length ? idx : retryDelays.length - 1];
+            if (delay > Duration.zero) {
+              await Future<void>.delayed(delay);
+            }
+          }
+        }
+      }
+      // Konsistensi akhir: total yang diketahui wajib terpenuhi
+      // persis — lebih/kurang berarti sumber berbohong; kandidat
+      // gugur jujur daripada berkas cacat dinyatakan selesai.
+      if (total != null && done != total) {
+        throw DioException(
+          requestOptions: RequestOptions(path: current.url),
+          type: DioExceptionType.badResponse,
+          message: 'ukuran akhir $done tak cocok dengan total $total',
+        );
+      }
+      return (size: done, info: current);
+    } finally {
+      await raf?.close();
+    }
+  }
+}
+
 /// Unduhan lagu untuk putar offline (F2 Batch 2; disapukan D-14 pra-1.0.0).
 ///
 /// Antrean FIFO dengan maks 2 unduhan paralel; jeda per item & global
@@ -138,6 +444,9 @@ class DownloadService extends ChangeNotifier {
     connectTimeout: const Duration(seconds: 10),
     receiveTimeout: const Duration(minutes: 10),
   ));
+
+  /// Mesin ambil per segmen di atas [_dio] yang sama (Ronde 8101).
+  late final SegmentedFetcher _fetcher = SegmentedFetcher(dio: _dio);
   final Map<TrackKey, DownloadItemState> _items = {};
   final Map<TrackKey, CancelToken> _tokens = {};
   final List<TrackKey> _queue = [];
@@ -151,6 +460,10 @@ class DownloadService extends ChangeNotifier {
   /// tanpa pelaporan. Dipanggil sekali per unduhan yang benar-benar
   /// selesai, dari jalur unduhan sungguhan saja.
   void Function(Track track)? onDownloadCompleted;
+
+  /// Kait Ronde C4: unduhan sungguhan selesai & berkasnya terkomit di
+  /// [String] path — pemicu analisis hening latar (dipasang cangkang).
+  void Function(Track track, String path)? onDownloadFileCommitted;
 
   DownloadService(this.db, this.provider);
 
@@ -181,6 +494,23 @@ class DownloadService extends ChangeNotifier {
     for (final e in _items.entries) {
       if (e.value.status == DownloadStatus.done && e.value.localPath != null) {
         out[e.key] = e.value.localPath!;
+      }
+    }
+    return out;
+  }
+
+  /// Peta kunci → format aktual unduhan untuk handler (Ronde 8096,
+  /// sejajar [downloadedPaths]): hanya item selesai yang formatnya
+  /// benar-benar tercatat; yang tidak tercatat tidak muncul di peta
+  /// (penanda Player memilih absen untuknya).
+  Map<TrackKey, ({String? codec, int? bitrate})> get downloadedFormats {
+    final out = <TrackKey, ({String? codec, int? bitrate})>{};
+    for (final e in _items.entries) {
+      final s = e.value;
+      if (s.status == DownloadStatus.done &&
+          s.localPath != null &&
+          (s.codec != null || s.formatBitrate != null)) {
+        out[e.key] = (codec: s.codec, bitrate: s.formatBitrate);
       }
     }
     return out;
@@ -234,6 +564,8 @@ class DownloadService extends ChangeNotifier {
         error: status == DownloadStatus.failed && r['status'] == 'done'
             ? l10n.dlErrFileMissing
             : null,
+        codec: r['codec'] as String?,
+        formatBitrate: r['format_bitrate'] as int?,
       );
       if (status == DownloadStatus.failed && r['status'] == 'done' && !exists) {
         await db.saveDownloadItem(k,
@@ -297,6 +629,8 @@ class DownloadService extends ChangeNotifier {
       bytesDone: cur?.bytesDone ?? 0,
       localPath: cur?.localPath,
       quality: quality.name,
+      codec: cur?.codec,
+      formatBitrate: cur?.formatBitrate,
     ));
     await db.saveDownloadItem(k,
         status: 'queued', bytesTotal: cur?.bytesTotal,
@@ -366,19 +700,28 @@ class DownloadService extends ChangeNotifier {
         throw _QuotaFull();
       }
       final dir = await _dir();
-      final candidates = <StreamInfo?>[];
+      // Kandidat diresolusi MALAS (Ronde 8101): urutan & prioritas
+      // sama seperti lama (adaptif lalu muxed), tetapi kandidat
+      // berikut baru diresolusi bila kandidat berjalan gugur.
+      // Jalur resolusi segar (refreshInfo) mesin segmen memakai
+      // varian Fresh per kandidat (Ronde 8102, lihat panggilan
+      // fetch di bawah) — BUKAN penutup ini, agar URL hasil
+      // penyegaran sungguh baru.
+      final resolvers = <Future<StreamInfo?> Function()>[
+        () async => provider.resolveStream(item0.track, quality),
+        () async => provider.resolveMuxedFallback(item0.track),
+      ];
       Object? lastError;
-      try {
-        candidates.add(await provider.resolveStream(item0.track, quality));
-      } catch (e) {
-        lastError = e;
-      }
-      try {
-        candidates.add(await provider.resolveMuxedFallback(item0.track));
-      } catch (_) {}
       String? donePath;
       int doneSize = 0;
-      for (final info in candidates) {
+      StreamInfo? doneInfo;
+      for (var ci = 0; ci < resolvers.length; ci++) {
+        StreamInfo? info;
+        try {
+          info = await resolvers[ci]();
+        } catch (e) {
+          lastError = e;
+        }
         if (info == null) continue;
         final path = p.join(
             dir.path, downloadFileName(k, extensionForMime(info.mimeType)));
@@ -388,19 +731,73 @@ class DownloadService extends ChangeNotifier {
         await db.saveDownloadItem(k, status: 'running',
             bytesDone: resumeFrom, localPath: path, quality: quality.name);
         try {
-          doneSize = await _fetchToFile(info.url, path,
-              resumeFrom: resumeFrom, token: token, key: k, info: info);
+          final result = await _fetcher.fetch(
+            info: info,
+            // Penyegaran fetcher (Ronde 8102): resolusi ulang
+            // kandidat yang sama TANPA cache bila provider
+            // mendukung FreshResolution — resolusi biasa akan
+            // mengembalikan URL mati yang sama dari cache
+            // memori/DB (no-op terbukti, RANCANG-8102 §1.1).
+            // Provider tanpa kemampuan itu disegarkan lewat
+            // resolusi biasanya (perilaku 8101).
+            refreshInfo: () async {
+              try {
+                final prov = provider;
+                if (prov is FreshResolution) {
+                  final fr = prov as FreshResolution;
+                  return ci == 0
+                      ? await fr.resolveStreamFresh(item0.track, quality)
+                      : await fr.resolveMuxedFallbackFresh(item0.track);
+                }
+                return await resolvers[ci]();
+              } catch (_) {
+                return null;
+              }
+            },
+            path: path,
+            resumeFrom: resumeFrom,
+            token: token,
+            onProgress: (doneBytes, totalBytes) {
+              final cur = _items[k];
+              if (cur != null) {
+                _items[k] = cur.copyWith(
+                    bytesDone: doneBytes,
+                    bytesTotal: totalBytes ?? cur.bytesTotal);
+                _notifyThrottled();
+              }
+            },
+          );
+          doneSize = result.size;
           donePath = path;
+          doneInfo = result.info;
           break;
         } on DioException catch (e) {
           if (CancelToken.isCancel(e)) rethrow;
           lastError = e;
-          // Range ditolak sumber (403/416): berkas sebagian tak berguna di
-          // kandidat ini — buang, kandidat berikut mulai dari nol.
-          if (resumeFrom > 0) {
-            try { await File(path).delete(); } catch (_) {}
-            _items[k] = _items[k]!.copyWith(bytesDone: 0);
-          }
+          // Log insiden unduhan (Ronde 8102 §4.4): kegagalan
+          // kandidat selama ini tidak terlihat sama sekali —
+          // bangku 8101 tidak bisa menangkap kode status
+          // penolakan adaptifnya. Catat kandidat + status HTTP
+          // bila kegagalan terakhir membawa respons (tanpa URL/
+          // token, sesuai disiplin log jalur DIRECT).
+          final statusCode = e.response?.statusCode;
+          final sebab = statusCode != null
+              ? 'HTTP $statusCode'
+              : '${e.type.name}: ${(e.message ?? '').split('\n').first}';
+          Observability.instance.log(
+            'unduh-kandidat-gugur',
+            'kandidat ${ci + 1} itag=${info.itag ?? '-'} '
+            '"${item0.track.title}": ${sebab.length > 140 ? sebab.substring(0, 140) : sebab}',
+          );
+          // Range ditolak sumber (403/416): berkas sebagian milik encode
+          // kandidat yang gugur — kandidat berikut tak pernah memakainya,
+          // jadi buang SELALU, bukan hanya saat resumeFrom > 0
+          // (RANCANG-8101 §13.1: mesin segmen bisa meninggalkan megabita
+          // sebelum menyerah; menyimpannya membocorkan ruang permanen).
+          // Jalur jeda/batal tidak lewat sini (batal melempar ulang di
+          // atas) — berkas sebagian untuk resume tetap terpelihara.
+          try { await File(path).delete(); } catch (_) {}
+          _items[k] = _items[k]!.copyWith(bytesDone: 0);
         }
       }
       if (donePath == null) {
@@ -412,20 +809,33 @@ class DownloadService extends ChangeNotifier {
       if (expected != null && expected > 0 && size != expected) {
         // Ukuran akhir tak cocok dengan yang dijanjikan sumber: korup.
         _set(k, _items[k]!.copyWith(
-            status: DownloadStatus.corrupt, bytesDone: size, error: l10n.dlErrCorrupt));
+            status: DownloadStatus.corrupt, bytesDone: size,
+            error: l10n.dlErrCorrupt,
+            codec: doneInfo?.codec, formatBitrate: doneInfo?.bitrate));
         await db.saveDownloadItem(k, status: 'corrupt', bytesTotal: expected,
-            bytesDone: size, localPath: donePath, quality: quality.name);
+            bytesDone: size, localPath: donePath, quality: quality.name,
+            itag: doneInfo?.itag, codec: doneInfo?.codec,
+            mime: doneInfo?.mimeType, formatBitrate: doneInfo?.bitrate,
+            loudnessDb: doneInfo?.loudnessDb,
+            perceptualLoudnessDb: doneInfo?.perceptualLoudnessDb);
         return;
       }
       final checksum = await _sha256(file);
       await db.saveDownloadItem(k,
           status: 'done', bytesTotal: size, bytesDone: size,
-          localPath: donePath, checksum: checksum, quality: quality.name);
+          localPath: donePath, checksum: checksum, quality: quality.name,
+          itag: doneInfo?.itag, codec: doneInfo?.codec,
+          mime: doneInfo?.mimeType, formatBitrate: doneInfo?.bitrate,
+          loudnessDb: doneInfo?.loudnessDb,
+          perceptualLoudnessDb: doneInfo?.perceptualLoudnessDb);
       _set(k, _items[k]!.copyWith(
-          status: DownloadStatus.done, bytesTotal: size, bytesDone: size, localPath: donePath));
+          status: DownloadStatus.done, bytesTotal: size, bytesDone: size,
+          localPath: donePath,
+          codec: doneInfo?.codec, formatBitrate: doneInfo?.bitrate));
       // Kait selesai (U6 haptik, dipasang cangkang): hanya transisi
       // unduhan sungguhan yang sampai di sini yang melapor.
       onDownloadCompleted?.call(item0.track);
+      onDownloadFileCommitted?.call(item0.track, donePath);
     } on _QuotaFull {
       await db.saveDownloadItem(k, status: 'error',
           bytesDone: _items[k]?.bytesDone ?? 0, quality: quality.name);
@@ -476,52 +886,6 @@ class DownloadService extends ChangeNotifier {
       if (await f.exists() && await f.length() == recordedBytes) return recordedBytes;
     } catch (_) {}
     return 0;
-  }
-
-  /// Unduh [url] ke [path] lewat aliran; lanjut dari [resumeFrom] bila >0
-  /// (Range). Mengembalikan ukuran akhir berkas. Kemajuan ditulis ke state.
-  Future<int> _fetchToFile(String url, String path,
-      {required int resumeFrom,
-      required CancelToken token,
-      required TrackKey key,
-      StreamInfo? info}) async {
-    final resp = await _dio.get<ResponseBody>(
-      url,
-      cancelToken: token,
-      options: Options(
-        responseType: ResponseType.stream,
-        headers: {
-          // Pasangan UA–URL info dihormati (jalur DIRECT-1, Tahap 3).
-          ...(info == null ? LoadLadder.streamHeaders : LoadLadder.headersFor(info)),
-          if (resumeFrom > 0) 'Range': 'bytes=$resumeFrom-',
-        },
-      ),
-    );
-    final status = resp.statusCode ?? 0;
-    // Server mengabaikan Range (200): mulai dari nol, tulis ulang.
-    final append = resumeFrom > 0 && status == 206;
-    final startAt = append ? resumeFrom : 0;
-    final contentLength = resp.headers.value('content-length');
-    final total = contentLength == null
-        ? null
-        : (int.tryParse(contentLength) ?? 0) + startAt;
-    final file = File(path);
-    final raf = await file.open(mode: append ? FileMode.append : FileMode.write);
-    var done = startAt;
-    try {
-      await for (final chunk in resp.data!.stream) {
-        await raf.writeFrom(chunk);
-        done += chunk.length;
-        final cur = _items[key];
-        if (cur != null) {
-          _items[key] = cur.copyWith(bytesDone: done, bytesTotal: total ?? cur.bytesTotal);
-          _notifyThrottled();
-        }
-      }
-    } finally {
-      await raf.close();
-    }
-    return done;
   }
 
   Future<String> _sha256(File file) async {

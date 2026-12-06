@@ -205,6 +205,16 @@ class StreamInfo {
   /// (dipakai kabel pemulihan penolakan + statistik Diagnostik).
   final bool viaDirectPath;
 
+  // Identitas format (Ronde 8095, C1): semua opsional, bawaan null —
+  // konstruksi lama tidak berubah; field yang tidak tersedia di sumber
+  // dibiarkan null, tidak dikarang.
+  final int? itag;
+  final String? codec;
+  final int? sampleRate;
+  final int? contentLength;
+  final double? loudnessDb;
+  final double? perceptualLoudnessDb;
+
   const StreamInfo({
     required this.url,
     required this.mimeType,
@@ -212,7 +222,90 @@ class StreamInfo {
     required this.expiresAt,
     this.userAgent,
     this.viaDirectPath = false,
+    this.itag,
+    this.codec,
+    this.sampleRate,
+    this.contentLength,
+    this.loudnessDb,
+    this.perceptualLoudnessDb,
   });
+}
+
+/// Ekstrak parameter `codecs="..."` dari string MIME; null bila tidak ada.
+String? codecFromMime(String? mime) {
+  if (mime == null) return null;
+  final m = RegExp(r'codecs="([^"]+)"').firstMatch(mime) ??
+      RegExp(r"codecs='([^']+)'").firstMatch(mime) ??
+      RegExp(r'codecs=([^;]+)').firstMatch(mime);
+  final v = m?.group(1)?.trim();
+  return (v == null || v.isEmpty) ? null : v;
+}
+
+/// Nama tampilan codec dari string codecs mentah hasil [codecFromMime]
+/// (Ronde 8096): "opus" → Opus, keluarga mp4a → AAC, dst. Null bila
+/// tidak dikenal — nama codec TIDAK dikarang; penanda kualitas memilih
+/// absen daripada menampilkan label tebakan.
+String? codecDisplayName(String? codec) {
+  if (codec == null) return null;
+  final c = codec.trim().toLowerCase();
+  if (c.isEmpty) return null;
+  // Format muxed (itag 18) membawa DAFTAR codec video+audio, mis.
+  // "avc1.42001E, mp4a.40.2" — yang berbunyi di telinga adalah audionya,
+  // jadi nilai token per token dan ambil token AUDIO pertama yang
+  // dikenal; daftar yang hanya berisi video → null (jujur absen).
+  for (final token in c.split(',')) {
+    final name = _codecTokenDisplayName(token.trim());
+    if (name != null) return name;
+  }
+  return null;
+}
+
+String? _codecTokenDisplayName(String c) {
+  if (c == 'opus') return 'Opus';
+  if (c.startsWith('mp4a')) return 'AAC';
+  if (c == 'mp3') return 'MP3';
+  if (c == 'flac') return 'FLAC';
+  if (c == 'vorbis') return 'Vorbis';
+  if (c == 'ec-3') return 'E-AC-3';
+  if (c == 'ac-3') return 'AC-3';
+  if (c == 'alac') return 'ALAC';
+  if (c.startsWith('aac')) return 'AAC';
+  return null;
+}
+
+/// Label penanda kualitas aktual `<Codec> · <kbps> kbps` (Ronde 8096).
+/// Null bila codec tidak dikenal atau bitrate tidak diketahui —
+/// penanda disembunyikan, tidak pernah menampilkan tebakan atau label
+/// setelan. Pembulatan kbps ke bilangan terdekat:
+/// 149.628 bps → "Opus · 150 kbps". (Sejak Ronde 8097 inilah
+/// satu-satunya penanda kualitas di Player — slot bitrate D-18
+/// dicabut — dan StreamInfo yang masuk ke sini wajib milik anak
+/// yang menang/berbunyi, lihat FormatWinBook.)
+String? formatBadgeLabel(String? codec, int? bitrate) {
+  final name = codecDisplayName(codec);
+  if (name == null || bitrate == null) return null;
+  return '$name · ${(bitrate / 1000).round()} kbps';
+}
+
+/// Pemilihan sumber label penanda untuk trek yang sedang berbunyi
+/// (Ronde 8096). Trek yang diputar dari berkas unduhan ([downloaded])
+/// hanya memakai catatan format unduhannya ([downloadFormat]): tidak
+/// tercatat → null, TIDAK jatuh ke catatan streaming trek yang sama
+/// (yang berbunyi adalah berkasnya, bukan alirannya). Trek streaming
+/// memakai identitas [streamInfo] dari buku format pemenang
+/// (Ronde 8097: anak tangga yang menang / sajian proxy — BUKAN
+/// resolusi terakhir).
+String? formatLabelForPlayback({
+  required bool downloaded,
+  required ({String? codec, int? bitrate})? downloadFormat,
+  required StreamInfo? streamInfo,
+}) {
+  if (downloaded) {
+    final f = downloadFormat;
+    return f == null ? null : formatBadgeLabel(f.codec, f.bitrate);
+  }
+  final info = streamInfo;
+  return info == null ? null : formatBadgeLabel(info.codec, info.bitrate);
 }
 
 enum StreamQuality { low, normal, high }

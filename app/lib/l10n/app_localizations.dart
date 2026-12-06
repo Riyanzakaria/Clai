@@ -164,6 +164,30 @@ abstract class AppLocalizations {
   /// **'Kustom'**
   String get eqCustom;
 
+  /// No description provided for @eqAutoTitle.
+  ///
+  /// In id, this message translates to:
+  /// **'EQ Otomatis'**
+  String get eqAutoTitle;
+
+  /// No description provided for @eqAutoOff.
+  ///
+  /// In id, this message translates to:
+  /// **'Mati'**
+  String get eqAutoOff;
+
+  /// No description provided for @eqAutoCurve.
+  ///
+  /// In id, this message translates to:
+  /// **'Aktif — kurva trek ini'**
+  String get eqAutoCurve;
+
+  /// No description provided for @eqAutoWaiting.
+  ///
+  /// In id, this message translates to:
+  /// **'Aktif — menunggu data trek'**
+  String get eqAutoWaiting;
+
   /// No description provided for @eqBandLabel.
   ///
   /// In id, this message translates to:
@@ -2761,6 +2785,18 @@ abstract class AppLocalizations {
   /// In id, this message translates to:
   /// **'Berhenti otomatis: 3 lagu gagal berturut-turut.'**
   String get noticeAutoStop;
+
+  /// No description provided for @noticeTrackNotFound.
+  ///
+  /// In id, this message translates to:
+  /// **'Lagu itu tidak ditemukan — daftarnya baru berubah. Ketuk lagunya sekali lagi.'**
+  String get noticeTrackNotFound;
+
+  /// No description provided for @playerNetworkTrouble.
+  ///
+  /// In id, this message translates to:
+  /// **'Koneksi sedang bermasalah — masih mencoba…'**
+  String get playerNetworkTrouble;
 
   /// No description provided for @noticeTryingOtherPath.
   ///

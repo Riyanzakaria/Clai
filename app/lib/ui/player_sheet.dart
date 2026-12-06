@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../app.dart';
+import '../domain/models.dart' show TrackKey;
 import '../core/clai_icons.dart';
 import '../core/artwork.dart';
 import '../core/tokens.dart';
@@ -200,9 +201,12 @@ class PlayerSheet extends ConsumerWidget {
           initialPosition: handler.position,
           playbackStateStream: handler.playbackState.stream,
           initialPlaybackState: handler.playbackState.valueOrNull,
-          bitrateKbps: handler.currentBitrate == null
-              ? null
-              : (handler.currentBitrate! / 1000).round(),
+          formatChanges: handler.formatChanges,
+          formatLabel: () => handler.currentFormatLabel,
+          statusExtraLoading: () =>
+              handler.loadInFlight || handler.loadSuspectStalled,
+          statusNetworkSuspect: () => handler.networkSuspect,
+          statusNetworkLabel: context.l10n.playerNetworkTrouble,
           waveformData:
               current == null ? null : recorder.dataFor(current.key),
           onClose: () => Navigator.of(context).pop(),
@@ -383,19 +387,32 @@ class _LegacyPlayerSheet extends ConsumerWidget {
                       builder: (context, ps) {
                         final st = ps.data?.processingState;
                         final buffering = st == AudioProcessingState.buffering ||
-                            st == AudioProcessingState.loading;
+                            st == AudioProcessingState.loading ||
+                            // Ronde Niat-Putar: muat dari keadaan jeda tidak
+                            // menaikkan processingState terbitan —
+                            // slot (dan string jaringan C4) harus
+                            // tetap bisa tampil selama mesin
+                            // memperjuangkan muat trek berjalan.
+                            handler.loadInFlight ||
+                            // Ronde Pemulihan:
+                            // niat hidup + pemain diam + suspect segar
+                            // walau sumber terkomit & state terbitan idle.
+                            handler.loadSuspectStalled;
                         // D-25: slot status hanya bicara bila buffering
                         // bertahan >5 dtk (DS 6.9) — bukan kedip seketika.
-                        // D-18: selain itu slot menampilkan bitrate aliran
-                        // yang benar-benar diputar (label jujur).
+                        // (Bitrate D-18 dicabut Ronde 8097 — lihat
+                        // _StatusSlot.)
                         return _StatusSlot(
                           buffering: buffering,
                           bufferingLabel: st == AudioProcessingState.loading
                               ? context.l10n.commonLoading
                               : context.l10n.playerBuffering,
-                          bitrateKbps: handler.currentBitrate == null
-                              ? null
-                              : (handler.currentBitrate! / 1000).round(),
+                          // Ronde Bedah Sesi: sesudah
+                          // >5 dtk (gerbang tampil slot ini sendiri)
+                          // DAN handler menyatakan jaringan dicurigai,
+                          // teksnya kalimat jujur soal koneksi.
+                          networkSuspect: handler.networkSuspect,
+                          networkLabel: context.l10n.playerNetworkTrouble,
                         );
                       },
                     ),
@@ -512,15 +529,21 @@ class _CtrlButton extends StatelessWidget {
       );
 }
 
-/// Slot status Player (DS 6.9, Sapuan D-25 + D-18): label buffering hanya
+/// Slot status Player (DS 6.9, Sapuan D-25): label buffering hanya
 /// muncul bila keadaan buffering/loading bertahan LEBIH dari 5 detik;
-/// selain itu slot menampilkan bitrate aliran aktif (label jujur D-18)
-/// atau kosong.
+/// selain itu slot KOSONG. (Fungsi bitrate D-18 yang dulu berbagi
+/// slot ini DICABUT pada Ronde 8097 atas keputusan pemilik 28 Nov
+/// 2026: angkanya berasal dari resolusi terakhir, terbukti basi di
+/// HP pemilik — dua angka berbeda di satu layar. Satu-satunya
+/// penanda kualitas kini penanda format pemenang 8096/8097 di
+/// bawah baris artis.)
 class _StatusSlot extends StatefulWidget {
   final bool buffering;
   final String bufferingLabel;
-  final int? bitrateKbps;
-  const _StatusSlot({required this.buffering, required this.bufferingLabel, required this.bitrateKbps});
+  final bool networkSuspect;
+  final String networkLabel;
+  const _StatusSlot({required this.buffering, required this.bufferingLabel,
+      this.networkSuspect = false, this.networkLabel = ''});
   @override
   State<_StatusSlot> createState() => _StatusSlotState();
 }
@@ -561,12 +584,8 @@ class _StatusSlotState extends State<_StatusSlot> {
   @override
   Widget build(BuildContext context) {
     if (_showBuffering && widget.buffering) {
-      return Text(widget.bufferingLabel,
-          style: const TextStyle(fontSize: 12, color: ClaiColors.inkFaint));
-    }
-    final kbps = widget.bitrateKbps;
-    if (kbps != null && !widget.buffering) {
-      return Text(context.l10n.playerBitrate(kbps),
+      return Text(
+          widget.networkSuspect ? widget.networkLabel : widget.bufferingLabel,
           style: const TextStyle(fontSize: 12, color: ClaiColors.inkFaint));
     }
     return const Text('', style: TextStyle(fontSize: 12));
@@ -618,8 +637,19 @@ class PlayerBoardBody extends ConsumerWidget {
   final Duration initialPosition;
   final Stream<PlaybackState> playbackStateStream;
   final PlaybackState? initialPlaybackState;
-  final int? bitrateKbps;
   final WaveformData? waveformData;
+
+  /// Penanda kualitas aktual (Ronde 8096): denyut perubahan format +
+  /// pembaca labelnya. Opsional — papan tanpa keduanya merender persis
+  /// seperti sebelumnya (penanda absen).
+  final Stream<TrackKey>? formatChanges;
+  final String? Function()? formatLabel;
+  /// Ronde Pemulihan: pengumpan status muat
+  /// tambahan & label jaringan untuk slot status papan (opsional agar
+  /// papan tanpa keduanya merender persis seperti sebelumnya).
+  final bool Function()? statusExtraLoading;
+  final bool Function()? statusNetworkSuspect;
+  final String statusNetworkLabel;
   final VoidCallback onClose;
   final VoidCallback onMore;
   final VoidCallback onLike;
@@ -647,8 +677,12 @@ class PlayerBoardBody extends ConsumerWidget {
     required this.initialPosition,
     required this.playbackStateStream,
     required this.initialPlaybackState,
-    required this.bitrateKbps,
     required this.waveformData,
+    this.formatChanges,
+    this.formatLabel,
+    this.statusExtraLoading,
+    this.statusNetworkSuspect,
+    this.statusNetworkLabel = '',
     required this.onClose,
     required this.onMore,
     required this.onLike,
@@ -987,6 +1021,7 @@ class PlayerBoardBody extends ConsumerWidget {
               _FittedTitle(text: item.title, maxWidth: titleMaxWidth),
               const SizedBox(height: 5),
               _artistLine(context),
+              _formatBadgeLine(context),
             ],
           ),
         ),
@@ -1002,6 +1037,41 @@ class PlayerBoardBody extends ConsumerWidget {
           onPressed: onLike,
         ),
       ],
+    );
+  }
+
+  /// Penanda kualitas aktual (Ronde 8096): tepat satu baris teks
+  /// keadaan 13 di bawah baris artis — `<Codec> · <kbps> kbps` dari
+  /// format yang benar-benar berbunyi (keputusan pemilik 27 Nov 2026).
+  /// Label null (identitas tak diketahui) → baris absen total; tidak
+  /// pernah menampilkan label setelan atau nilai trek sebelumnya,
+  /// karena label dibaca dari keadaan handler yang terkunci trek
+  /// berjalan pada setiap denyut perubahan format.
+  Widget _formatBadgeLine(BuildContext context) {
+    final changes = formatChanges;
+    final read = formatLabel;
+    if (changes == null || read == null) return const SizedBox.shrink();
+    final palette = amb.palette;
+    return StreamBuilder<TrackKey>(
+      stream: changes,
+      builder: (context, _) {
+        final label = read();
+        if (label == null) return const SizedBox.shrink();
+        return Padding(
+          padding: const EdgeInsets.only(top: 3),
+          child: Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 13,
+              color: palette.active
+                  ? palette.inkSoftOver(ClaiColors.base)
+                  : ClaiColors.inkSecondary,
+            ),
+          ),
+        );
+      },
     );
   }
 
@@ -1062,11 +1132,14 @@ class PlayerBoardBody extends ConsumerWidget {
                         final st = psSnap.data?.processingState;
                         return _StatusSlot(
                           buffering: st == AudioProcessingState.buffering ||
-                              st == AudioProcessingState.loading,
+                              st == AudioProcessingState.loading ||
+                              (statusExtraLoading?.call() ?? false),
                           bufferingLabel: st == AudioProcessingState.loading
                               ? context.l10n.commonLoading
                               : context.l10n.playerBuffering,
-                          bitrateKbps: bitrateKbps,
+                          networkSuspect:
+                              statusNetworkSuspect?.call() ?? false,
+                          networkLabel: statusNetworkLabel,
                         );
                       },
                     ),

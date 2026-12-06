@@ -209,8 +209,20 @@ class _LocalFilesBodyState extends ConsumerState<LocalFilesBody> {
                         ),
                       ),
                     ),
-              onTap: () => handler.playTracks(tracks, tracks.indexOf(t),
-                  kind: 'local', label: l.localTitle),
+              // Ronde Bedah Sesi: resolusi berbasis
+              // KUNCI, bukan identitas objek — scan() mencetak instans
+              // Track baru tiap pindai, jadi indexOf bisa -1 dan handler
+              // dulu menjepitnya buta ke trek 0. Tak ketemu → JANGAN
+              // putar; pindai ulang agar daftar segar.
+              onTap: () {
+                final idx = tracks.indexWhere((x) => x.key == t.key);
+                if (idx < 0) {
+                  _scan();
+                  return;
+                }
+                handler.playTracks(tracks, idx,
+                    kind: 'local', label: l.localTitle);
+              },
             ),
         ],
       ],

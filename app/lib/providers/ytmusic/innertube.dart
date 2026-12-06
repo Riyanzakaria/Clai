@@ -632,6 +632,31 @@ SearchResults parseSearchResponse(Map<String, dynamic> json) {
   );
 }
 
+/// Bilangan longgar desimal: JSON InnerTube mencampur num dan String
+/// untuk kolom yang sama (pola [_looseInt], untuk nilai dB).
+double? _looseDouble(Object? v) {
+  if (v is num) return v.toDouble();
+  if (v is String) return double.tryParse(v);
+  return null;
+}
+
+/// Metadata kenyaringan satu trek dari respons player (Ronde 8103,
+/// C2): `playerConfig.audioConfig` membawa `loudnessDb` (relatif
+/// terhadap −7 LUFS) dan `perceptualLoudnessDb` (LUFS absolut) —
+/// pengukuran sumber atas master yang sama dengan yang diputar.
+/// Murni & total (diuji dengan fixture): bentuk apa pun yang tak
+/// dikenal menghasilkan null, tidak pernah melempar — ketiadaan
+/// data berarti trek tidak dinormalisasi, bukan galat.
+({double? loudnessDb, double? perceptualLoudnessDb}) loudnessFromPlayerResponse(
+    Map<String, dynamic> playerRes) {
+  final ac = asMap(asMap(playerRes['playerConfig'])?['audioConfig']);
+  if (ac == null) return (loudnessDb: null, perceptualLoudnessDb: null);
+  return (
+    loudnessDb: _looseDouble(ac['loudnessDb']),
+    perceptualLoudnessDb: _looseDouble(ac['perceptualLoudnessDb']),
+  );
+}
+
 /// Pilih format audio terbaik dari respons player InnerTube (murni — diuji dengan fixture).
 /// Hanya format dengan URL langsung yang dipilih; format signatureCipher dilewati di F1
 /// (Blueprint 5.4) karena klien ANDROID/IOS terbukti mengembalikan URL langsung (probe v4).
@@ -659,12 +684,28 @@ StreamInfo? pickStreamFormat(Map<String, dynamic> playerRes, StreamQuality quali
   for (final f in audio) {
     if (((f['bitrate'] as num?) ?? 0) <= quality.maxBitrate) chosen = f;
   }
+  final fullMime = (chosen['mimeType'] as String?) ?? 'audio/mp4';
+  final loud = loudnessFromPlayerResponse(playerRes);
   return StreamInfo(
     url: chosen['url'] as String,
-    mimeType: ((chosen['mimeType'] as String?) ?? 'audio/mp4').split(';').first,
+    mimeType: fullMime.split(';').first,
     bitrate: (chosen['bitrate'] as num?)?.toInt(),
     expiresAt: DateTime.now().add(Duration(seconds: _expiresSeconds(sd) - 300)),
+    itag: _looseInt(chosen['itag']),
+    codec: codecFromMime(fullMime),
+    sampleRate: _looseInt(chosen['audioSampleRate']),
+    contentLength: _looseInt(chosen['contentLength']),
+    loudnessDb: loud.loudnessDb,
+    perceptualLoudnessDb: loud.perceptualLoudnessDb,
   );
+}
+
+/// Bilangan longgar: JSON InnerTube mencampur num dan String untuk
+/// kolom yang sama (audioSampleRate/contentLength kadang String).
+int? _looseInt(Object? v) {
+  if (v is num) return v.toInt();
+  if (v is String) return int.tryParse(v);
+  return null;
 }
 
 /// Deteksi "tidak tersedia di wilayah ini" dari playabilityStatus
@@ -711,10 +752,20 @@ StreamInfo? pickMuxedFallbackFormat(Map<String, dynamic> playerRes) {
     return ((a['bitrate'] as num?) ?? 0).compareTo((b['bitrate'] as num?) ?? 0);
   });
   final chosen = formats.first;
+  final fullMime = (chosen['mimeType'] as String?) ?? 'video/mp4';
+  // Kenyaringan adalah sifat TREK, bukan format: anak muxed membawa
+  // nilai yang sama dari respons yang sama (Ronde 8103, C2).
+  final loud = loudnessFromPlayerResponse(playerRes);
   return StreamInfo(
     url: chosen['url'] as String,
-    mimeType: ((chosen['mimeType'] as String?) ?? 'video/mp4').split(';').first,
+    mimeType: fullMime.split(';').first,
     bitrate: (chosen['bitrate'] as num?)?.toInt(),
     expiresAt: DateTime.now().add(Duration(seconds: _expiresSeconds(sd) - 300)),
+    itag: _looseInt(chosen['itag']),
+    codec: codecFromMime(fullMime),
+    sampleRate: _looseInt(chosen['audioSampleRate']),
+    contentLength: _looseInt(chosen['contentLength']),
+    loudnessDb: loud.loudnessDb,
+    perceptualLoudnessDb: loud.perceptualLoudnessDb,
   );
 }

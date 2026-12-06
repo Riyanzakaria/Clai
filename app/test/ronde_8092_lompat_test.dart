@@ -20,7 +20,7 @@ void main() {
       int pos = 1000,
       int buf = 5000,
     }) => w.feed(
-      playing: playing,
+      intentToPlay: playing,
       loadingOrBuffering: loading,
       positionMs: pos,
       bufferedPositionMs: buf,
@@ -105,7 +105,7 @@ void main() {
       int pos = 1000,
       int buf = 5000,
     }) => w.feed(
-      playing: playing,
+      intentToPlay: playing,
       loadingOrBuffering: loading,
       positionMs: pos,
       bufferedPositionMs: buf,

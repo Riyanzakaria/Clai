@@ -56,6 +56,20 @@ class ResolvingAudioSource extends StreamAudioSource {
   /// sesi / mengecualikan trek.
   final void Function()? onPrimaryRejected;
 
+  /// Laporan format SAJIAN (Ronde 8097): dipanggil dari [request]
+  /// sesudah satu ambilan BERHASIL, hanya saat info yang benar-benar
+  /// disajikan BERUBAH (sajian pertama, dan peralihan ke cadangan).
+  /// Inilah kebenaran yang mengikat penanda kualitas Player ke anak
+  /// yang berbunyi: anak proxy tidak menentukan formatnya saat
+  /// dibangun, melainkan saat byte pertama mengalir — dan bisa
+  /// berganti di tengah jalan hanya lewat peralihan fallback di
+  /// sini. Ambilan yang gagal tidak melaporkan apa pun.
+  final void Function(StreamInfo info)? onServingFormat;
+
+  /// Kunci identitas sajian terakhir yang sudah dilaporkan
+  /// (itag|url) — penanda perubahan untuk [onServingFormat].
+  String? _servingReportedKey;
+
   /// Jeda coba-ulang jendela yang ditolak 403/429 sebelum vonis
   /// (pelajaran MWEB upstream: 403 transien sembuh dengan jeda + coba
   /// lagi pada URL yang sama — jangan ulangi dosa memperlakukan 403
@@ -82,7 +96,7 @@ class ResolvingAudioSource extends StreamAudioSource {
   bool get fallbackActive => _onFallback;
 
   ResolvingAudioSource(this.track, this.resolve,
-      {super.tag, this.resolveFallback, RangeFetcher? fetcher, this.onPrimaryRejected}) {
+      {super.tag, this.resolveFallback, RangeFetcher? fetcher, this.onPrimaryRejected, this.onServingFormat}) {
     this.fetcher = fetcher ?? _defaultFetch;
   }
 
@@ -145,6 +159,16 @@ class ResolvingAudioSource extends StreamAudioSource {
     if (attempt.statusCode != HttpStatus.ok && attempt.statusCode != HttpStatus.partialContent) {
       unawaited(attempt.body.drain<void>().catchError((_) {}));
       throw Exception('aliran "${track.title}" ditolak sumber (HTTP ${attempt.statusCode})');
+    }
+    // Ronde 8097: ambilan berhasil — [info] kini adalah format yang
+    // benar-benar menyajikan byte (utama, atau cadangan sesudah
+    // peralihan di atas). Laporkan ke penanda kualitas hanya saat
+    // sajiannya berubah; permintaan rentang berikutnya pada sajian
+    // yang sama tidak melaporkan ulang.
+    final servingKey = '${info.itag}|${info.url}';
+    if (_servingReportedKey != servingKey) {
+      _servingReportedKey = servingKey;
+      onServingFormat?.call(info);
     }
     final plan = planResponse(
       rangeRequested: rangeRequested,

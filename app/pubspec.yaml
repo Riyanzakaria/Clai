@@ -1,7 +1,7 @@
 name: clai
 description: "Clai — an open-source music player for Android. No account, no ads, no telemetry: your library, playlists, and listening history live only on your phone."
 publish_to: 'none'
-version: 2.1.1+8094
+version: 2.1.1+10118
 
 environment:
   sdk: ^3.9.0
@@ -34,6 +34,16 @@ dev_dependencies:
     sdk: flutter
   flutter_lints: ^5.0.0
   sqflite_common_ffi: ^2.3.6
+
+dependency_overrides:
+  # Ronde 8098: just_audio 0.10.6 di-vendor dengan SATU tambalan —
+  # sebab natif galat pemain (kode media3 + rantai penyebab + status
+  # HTTP) ditambahkan ke pesan galat agar sampai ke log insiden
+  # aplikasi; stok upstream hanya mengirim "(0) Source error" buta
+  # dan 0.10.6 adalah versi terbarunya (tak ada rilis yang menambal
+  # celah itu). Detail + cara memperbarui: third_party/just_audio/PATCHES.md
+  just_audio:
+    path: third_party/just_audio
 
 flutter:
   uses-material-design: true

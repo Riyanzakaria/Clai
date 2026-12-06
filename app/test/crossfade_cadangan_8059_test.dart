@@ -66,10 +66,18 @@ void main() {
         () async {
       final l = ladder();
       final installed = <AudioSource>[];
-      // Pemain tiruan: menolak byte anak adaptif di tingkat pemain
+      // Pemain tiruan: menolak sumber langsung di tingkat pemain
       // (resolusi sukses, ambil byte 403 — pola badai 2026-11-11),
-      // menerima anak lain.
+      // menerima anak muxed.
+      // Ronde 8099: sumber langsung yang dicoba pertama kini anak
+      // PROXY — penolakannya di tingkat pemain berarti utama ditolak
+      // sesudah coba-ulang internal DAN cadangan di dalam sumber
+      // ikut tak tersaji; dimodelkan sebagai penolakan pasang
+      // sumbernya, lalu anak URI adaptif ditolak seperti sebelumnya.
       Future<void> install(AudioSource child) async {
+        if (child is ResolvingAudioSource) {
+          throw StateError('PlayerException (403) source error');
+        }
         if (child is UriAudioSource &&
             child.uri.toString() == 'https://contoh/adaptif') {
           throw StateError('PlayerException (403) source error');
@@ -92,8 +100,13 @@ void main() {
           reason: 'pemenang cadangan menjadi lengket, seperti gapless');
     });
 
-    test('(1b) adaptif + muxed gugur di pemain → anak proxy menyelamatkan',
-        () async {
+    test(
+        '(1b) anak proxy — kini percobaan pertama — terpasang saat '
+        'pemain menolak anak URI', () async {
+      // Ronde 8099: peran anak proxy berbalik dari penyelamat terakhir
+      // menjadi percobaan pertama; yang dikunci tetap sama: sebuah
+      // ResolvingAudioSource yang terpasang & menang saat anak URI
+      // tidak bisa dipakai (muxed tak tersedia, URI ditolak pemain).
       final l = ladder(muxed: (t) async => null); // muxed tak tersedia
       final installed = <AudioSource>[];
       Future<void> install(AudioSource child) async {
@@ -110,7 +123,7 @@ void main() {
         },
         isAbortError: (e) => e is _Abort || e is DirectSuperseded,
       );
-      expect(winner, LoadLadder.rungProxy);
+      expect(winner, LoadLadder.rungAdaptiveProxy);
       expect(installed.single, isA<ResolvingAudioSource>());
     });
 
@@ -133,6 +146,28 @@ void main() {
           return info('https://contoh/muxed');
         },
       );
+      // Ronde 8099 (pementasan dua fase): resolusi adaptif yang
+      // melempar DirectSuperseded kini tinggal di anak adaptif URI —
+      // anak proxy yang dicoba pertama tidak me-resolusi saat bangun.
+      // Fase 1 (niat berlaku): anak proxy dibuat gugur saat muat,
+      // adaptif URI menang → lengket di adaptif URI. Fase 2 (niat
+      // sudah tergantikan SEBELUM resolusi jalan): run mulai dari
+      // adaptif URI dan DirectSuperseded menghentikan panjat —
+      // seluruh asersi asli uji ini dipertahankan pada fase 2.
+      wanted = true;
+      await l.run(
+        attempt: (rung) async {
+          if (rung == LoadLadder.rungAdaptiveProxy) {
+            throw StateError('anak proxy gugur saat muat');
+          }
+          await l.childFor(track, rung,
+              strict: true, stillWanted: () => wanted);
+        },
+        isAbortError: (e) => e is _Abort || e is DirectSuperseded,
+      );
+      expect(l.stickyRung, LoadLadder.rungAdaptiveUri);
+
+      wanted = false;
       var rungFailedCalls = 0;
       await expectLater(
         l.run(
@@ -164,7 +199,9 @@ void main() {
             await l.childFor(track, rung, strict: true);
             // Pemasangan anak pertama ditolak pemain DAN pada saat yang
             // sama niat pengguna sudah berpindah (ketukan lebih baru).
-            if (rung == LoadLadder.rungAdaptiveUri) {
+            // Ronde 8099: anak pertama kini anak proxy; anak kedua
+            // (adaptif URI) mencapai titik komit dan panjat berhenti.
+            if (rung == LoadLadder.rungAdaptiveProxy) {
               wanted = false;
               throw StateError('PlayerException (403) source error');
             }
@@ -175,12 +212,16 @@ void main() {
         ),
         throwsA(isA<_Abort>()),
       );
-      expect(tried, [LoadLadder.rungAdaptiveUri, LoadLadder.rungMuxedUri],
+      expect(tried, [LoadLadder.rungAdaptiveProxy, LoadLadder.rungAdaptiveUri],
           reason: 'panjat berhenti tepat di titik komit anak kedua');
     });
 
-    test('(3) jalur sehat: satu percobaan, muxed tak tersentuh, lengket diam',
-        () async {
+    test(
+        '(3) jalur sehat: satu percobaan (anak proxy), muxed tak '
+        'tersentuh, lengket diam', () async {
+      // Ronde 8099: jalur sehat kini memasang anak PROXY pada
+      // percobaan pertama (itulah promosinya); resolusi adaptifnya
+      // malas sehingga resolver muxed tetap tak tersentuh.
       var muxedCalls = 0;
       final l = ladder(muxed: (t) async {
         muxedCalls++;
@@ -196,12 +237,11 @@ void main() {
         },
         isAbortError: (e) => e is _Abort || e is DirectSuperseded,
       );
-      expect(winner, LoadLadder.rungAdaptiveUri);
-      expect(tried, [LoadLadder.rungAdaptiveUri]);
+      expect(winner, LoadLadder.rungAdaptiveProxy);
+      expect(tried, [LoadLadder.rungAdaptiveProxy]);
       expect(muxedCalls, 0);
-      expect((installed.single as UriAudioSource).uri.toString(),
-          'https://contoh/adaptif');
-      expect(l.stickyRung, LoadLadder.rungAdaptiveUri);
+      expect(installed.single, isA<ResolvingAudioSource>());
+      expect(l.stickyRung, LoadLadder.rungAdaptiveProxy);
     });
   });
 
@@ -222,15 +262,34 @@ void main() {
       final body = bodyBetween(
           'Future<void> _xfPlayCurrent(', '/// Satu detak monitor');
       expect(body, contains('_ladder.run('));
-      expect(body,
-          contains('isAbortError: (e) => e is _Superseded || e is DirectSuperseded'));
+      expect(body, contains('isAbortError: isLadderAbortError'));
       expect(body, contains("'crossfade-tangga-gagal'"));
       expect(body, contains('on DirectSuperseded'));
       expect(body, contains('on _Superseded'));
       // Penjaga pasca-pasang 8054 tetap utuh sesudah panjat.
       expect(body,
           contains('if (superseded()) return; // ketukan lebih baru tiba saat memasang'));
-      expect(body, contains('await _activePlayer.play();'));
+      // Ronde C4 Paket C Butir 2 (menggantikan kunci lama
+      // 'await _activePlayer.play();'): string lama itu mengunci
+      // perilaku yang TERBUKTI cacat di bangku 8108 Butir 9a —
+      // Future play() just_audio dari keadaan belum berputar baru
+      // selesai saat jeda/berhenti/tamat, jadi kait potong hening
+      // di ekor _xfPlayCurrent tertahan sepanjang trek pada ketuk
+      // langsung crossfade (F1b utuh 37.210 ms). Kontrak yang sah
+      // kini: play() dipanggil TANPA await (pola Paket A) dengan
+      // galat dicatat 'putar-gagal', dan kait potong hening berdiri
+      // SESUDAH pemanggilan itu di ekor fungsi yang sama.
+      expect(body, isNot(contains('await _activePlayer.play();')),
+          reason: 'meng-await play() menahan kait potong hening '
+              'sepanjang trek (bangku 8108 Butir 9a)');
+      expect(body, contains('_activePlayer.play()'));
+      expect(body, contains("'putar-gagal'"));
+      final playAt = body.indexOf('_activePlayer.play()');
+      final silenceAt =
+          body.indexOf('unawaited(_silenceOnTrackStarted(t));');
+      expect(silenceAt, greaterThan(playAt),
+          reason: 'kait potong hening tetap di ekor, sesudah play() '
+              'dipanggil — kini tanpa tertahan await');
     });
 
     test('_xfPreload menaiki tangga & menandai degradasi dari anak pemenang',
@@ -269,8 +328,9 @@ void main() {
       expect(idxXf, greaterThan(idxInterruption),
           reason: 'saringan interupsi mendahului semua cabang pemulihan');
       // Coba-ulang crossfade tetap lewat _xfPlayCurrent (yang kini
-      // menaiki tangga di dalamnya).
-      expect(body, contains('await _xfPlayCurrent(cur);'));
+      // menaiki tangga di dalamnya; sejak 8116 dengan honorDoor: false
+      // — bangun pemulihan tidak dipotong di pintu tangga).
+      expect(body, contains('await _xfPlayCurrent(cur, honorDoor: false);'));
     });
   });
 }

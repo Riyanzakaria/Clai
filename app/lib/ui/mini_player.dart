@@ -51,6 +51,21 @@ MiniSwipeAction miniSwipeDecision({
   return MiniSwipeAction.none;
 }
 
+/// Keadaan tombol kendali mini-player agar tombol Jeda tetap dapat diketuk
+/// saat buffering maupun saat resolusi sumber berlangsung ([loadInFlight]).
+({bool showLoading, bool tapPauses}) miniPlayerControlState({
+  required bool playing,
+  required AudioProcessingState? processingState,
+  required bool loadInFlight,
+}) {
+  final showLoading =
+      processingState == AudioProcessingState.loading ||
+      processingState == AudioProcessingState.buffering ||
+      loadInFlight;
+  final tapPauses = playing || loadInFlight;
+  return (showLoading: showLoading, tapPauses: tapPauses);
+}
+
 /// Alfa petunjuk tepi geser mini player (U-1): cukup terlihat sebagai
 /// petunjuk, cukup samar agar tak bersaing dengan teks/tombol.
 const double kMiniSwipeHintAlpha = 0.2;
@@ -415,36 +430,20 @@ class _MiniPlayerState extends ConsumerState<MiniPlayer>
                                     initialData:
                                         handler.playbackState.valueOrNull,
                                     builder: (context, ps) {
-                                      final playing = ps.data?.playing ?? false;
-                                      final loading =
-                                          ps.data?.processingState ==
-                                              AudioProcessingState.loading ||
-                                          ps.data?.processingState ==
-                                              AudioProcessingState.buffering;
-                                      if (loading) {
-                                        return const SizedBox(
-                                          width: 40,
-                                          height: 40,
-                                          child: Center(
-                                            child: SizedBox(
-                                              width: 22,
-                                              height: 22,
-                                              child: CircularProgressIndicator(
-                                                strokeWidth: 2,
-                                                color: ClaiColors.signal,
-                                              ),
-                                            ),
-                                          ),
-                                        );
-                                      }
+                                      final ctrl = miniPlayerControlState(
+                                        playing: ps.data?.playing ?? false,
+                                        processingState:
+                                            ps.data?.processingState,
+                                        loadInFlight: handler.loadInFlight,
+                                      );
                                       return Semantics(
                                         button: true,
-                                        label: playing
+                                        label: ctrl.tapPauses
                                             ? context.l10n.a11yPause
                                             : context.l10n.a11yPlay,
                                         child: PressableScale(
                                           child: GestureDetector(
-                                            onTap: () => playing
+                                            onTap: () => ctrl.tapPauses
                                                 ? handler.pauseNow()
                                                 : handler.playNow(),
                                             child: Container(
@@ -454,12 +453,28 @@ class _MiniPlayerState extends ConsumerState<MiniPlayer>
                                                 color: ClaiColors.signal,
                                                 shape: BoxShape.circle,
                                               ),
-                                              child: ClaiIcon(
-                                                playing
-                                                    ? ClaiIcons.pause
-                                                    : ClaiIcons.play,
-                                                color: ClaiColors.onSignal,
-                                                size: 20,
+                                              child: Stack(
+                                                alignment: Alignment.center,
+                                                children: [
+                                                  ClaiIcon(
+                                                    ctrl.tapPauses
+                                                        ? ClaiIcons.pause
+                                                        : ClaiIcons.play,
+                                                    color: ClaiColors.onSignal,
+                                                    size: 20,
+                                                  ),
+                                                  if (ctrl.showLoading)
+                                                    const SizedBox(
+                                                      width: 34,
+                                                      height: 34,
+                                                      child:
+                                                          CircularProgressIndicator(
+                                                        strokeWidth: 2,
+                                                        color:
+                                                            ClaiColors.onSignal,
+                                                      ),
+                                                    ),
+                                                ],
                                               ),
                                             ),
                                           ),

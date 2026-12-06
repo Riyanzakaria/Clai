@@ -43,6 +43,18 @@ class AppLocalizationsId extends AppLocalizations {
   String get eqCustom => 'Kustom';
 
   @override
+  String get eqAutoTitle => 'EQ Otomatis';
+
+  @override
+  String get eqAutoOff => 'Mati';
+
+  @override
+  String get eqAutoCurve => 'Aktif — kurva trek ini';
+
+  @override
+  String get eqAutoWaiting => 'Aktif — menunggu data trek';
+
+  @override
   String eqBandLabel(Object db, Object freq) {
     return '$freq — $db dB';
   }
@@ -1563,6 +1575,14 @@ class AppLocalizationsId extends AppLocalizations {
   @override
   String get noticeAutoStop =>
       'Berhenti otomatis: 3 lagu gagal berturut-turut.';
+
+  @override
+  String get noticeTrackNotFound =>
+      'Lagu itu tidak ditemukan — daftarnya baru berubah. Ketuk lagunya sekali lagi.';
+
+  @override
+  String get playerNetworkTrouble =>
+      'Koneksi sedang bermasalah — masih mencoba…';
 
   @override
   String noticeTryingOtherPath(Object title) {

@@ -19,17 +19,25 @@
 ///   proses idle dan posisi membeku > [stuckIdleThreshold] — sumber mati
 ///   yang tidak pernah melempar galat (pengawas posisi macet D-09 hanya
 ///   menjaga keadaan `ready`, jadi bentuk ini lolos darinya).
-enum CoherenceFault { none, sourcelessIntent, stuckIdle }
+enum CoherenceFault { none, sourcelessIntent, stuckIdle, frozenPaused }
 
 class SessionCoherenceWatchdog {
   static const sourcelessThreshold = Duration(seconds: 4);
   static const stuckIdleThreshold = Duration(seconds: 10);
+
+  /// Ronde Bedah Sesi: ambang beku-jeda — pemain
+  /// bersumber, tidak berbunyi, posisi membeku, padahal niat putar
+  /// pengguna masih aktif dan tidak ada sebab jeda yang tercatat.
+  static const frozenPausedThreshold = Duration(seconds: 15);
 
   DateTime? _sourcelessSince;
   bool _sourcelessFired = false;
   DateTime? _idleSince;
   int? _idlePositionMs;
   bool _idleFired = false;
+  DateTime? _frozenSince;
+  int? _frozenPositionMs;
+  bool _frozenFired = false;
 
   /// Beri makan satu sampel (detak 1 detik dari handler). Kembalikan fault
   /// TEPAT SEKALI per episode; episode berakhir saat syaratnya berhenti
@@ -40,7 +48,25 @@ class SessionCoherenceWatchdog {
     required bool processingIdle,
     required int positionMs,
     required DateTime now,
+    // Ronde Bedah Sesi: selama pemulihan berjalan,
+    // crossfade sibuk, atau pemain satunya sedang berbunyi, sesi
+    // sedang DIPERBAIKI/dilayani — bukan ditinggal mati. Kedua
+    // fault lama (dan beku-jeda) tidak menghitung; episode direset
+    // penuh agar penghitungan mulai dari nol sesudah jendela itu.
+    bool recoveryInProgress = false,
+    bool xfBusy = false,
+    bool otherPlayerSounding = false,
+    // Ronde Bedah Sesi: niat putar eksplisit yang
+    // belum dibatalkan sebab jeda apa pun + apakah proses sedang
+    // loading/buffering (keadaan muat yang sah, bukan beku).
+    bool playIntentActive = false,
+    bool processingLoadingOrBuffering = false,
+    bool loadInFlight = false,
   }) {
+    if (recoveryInProgress || xfBusy || otherPlayerSounding) {
+      _resetEpisodes();
+      return CoherenceFault.none;
+    }
     // Cabang niat-tanpa-sumber.
     if (intentPlaying && !hasSource && processingIdle) {
       _sourcelessSince ??= now;
@@ -70,14 +96,44 @@ class SessionCoherenceWatchdog {
       _idlePositionMs = null;
       _idleFired = false;
     }
+    // Cabang beku-jeda: niat putar aktif, sumber ada,
+    // pemain TIDAK berbunyi, proses bukan loading/buffering, dan
+    // posisi membeku > [frozenPausedThreshold]. Sebab jeda apa pun
+    // yang tercatat mematikan niat di handler (playIntentActive
+    // false), jadi jeda sah tidak pernah sampai ke cabang ini.
+    if (playIntentActive &&
+        hasSource &&
+        !intentPlaying &&
+        !processingLoadingOrBuffering &&
+        !loadInFlight) {
+      if (_frozenPositionMs != positionMs) {
+        _frozenPositionMs = positionMs;
+        _frozenSince = now;
+        _frozenFired = false;
+      } else if (!_frozenFired &&
+          _frozenSince != null &&
+          now.difference(_frozenSince!) > frozenPausedThreshold) {
+        _frozenFired = true;
+        return CoherenceFault.frozenPaused;
+      }
+    } else {
+      _frozenSince = null;
+      _frozenPositionMs = null;
+      _frozenFired = false;
+    }
     return CoherenceFault.none;
   }
 
-  void reset() {
+  void _resetEpisodes() {
     _sourcelessSince = null;
     _sourcelessFired = false;
     _idleSince = null;
     _idlePositionMs = null;
     _idleFired = false;
+    _frozenSince = null;
+    _frozenPositionMs = null;
+    _frozenFired = false;
   }
+
+  void reset() => _resetEpisodes();
 }

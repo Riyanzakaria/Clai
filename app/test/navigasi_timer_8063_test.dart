@@ -142,7 +142,7 @@ void main() {
     test('(7) skipToPrevious memakai kait skip baru, BUKAN kait lama',
         () {
       final b = body(handler, 'Future<void> skipToPrevious() async {',
-          'Future<void> _previousViaHistory() async {');
+          'Future<void> _previousViaHistoryCore(');
       expect(b.contains('onManualTrackSkip?.call()'), isTrue);
       expect(b.contains('onManualPlayAction'), isFalse);
     });
@@ -200,18 +200,17 @@ void main() {
     });
 
     test('(13) skipToNext menandai target lompatan perintah '
-        '(_skipTargetKey) untuk listener indeks', () {
+        '(_skipTargets.record) untuk listener indeks', () {
       final b = body(handler, 'Future<void> skipToNext() async {',
           'Future<void> skipToPrevious() async {');
-      expect(b.contains('_skipTargetKey = nextKey;'), isTrue);
-      expect(b.contains('_skipTargetAt = DateTime.now();'), isTrue);
+      expect(b.contains('_skipTargets.record(nextKey,'), isTrue);
     });
 
     test('(14) _onIndexChanged menekan kait akhir alami HANYA untuk '
         'lompatan bertanda perintah (fireNaturalEnd)', () {
       final b = body(handler, 'void _onIndexChanged(int sourceIndex) {',
-          'void _syncEngineTo(int fullIndex) {');
-      expect(b.contains('_skipTargetKey'), isTrue);
+          'void _syncEngineToCore(int fullIndex');
+      expect(b.contains('_skipTargets.consume(t.key,'), isTrue);
       expect(
           b.contains(
               '_closeTrackEvent(prev,\n            completed: true, fireNaturalEnd: fireNaturalEnd);'),

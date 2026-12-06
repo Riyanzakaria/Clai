@@ -15,16 +15,22 @@ import '../services/ambient_theme.dart';
 import '../services/audio_fx_service.dart';
 import '../services/gate_metrics.dart';
 import '../services/observability.dart';
+import '../services/silence_analyzer.dart';
 import '../services/sys_channel.dart';
 import 'crossfade.dart';
+import 'format_win_book.dart';
 import 'interruption_policy.dart';
 import 'load_ladder.dart';
 import 'loading_watchdog.dart';
+import 'autoeq_curve.dart';
+import 'loudness_gain.dart';
 import 'queue_engine.dart';
 import 'repeat_detector.dart';
 import 'similarity.dart';
 import 'session_coherence.dart';
 import 'session_fx_tracker.dart';
+import 'silence_cut_engine.dart';
+import 'silence_plan.dart';
 import 'source_sync.dart';
 import 'stall_watchdog.dart';
 import 'test_tone.dart';
@@ -33,6 +39,357 @@ import 'test_tone.dart';
 /// gugur diam-diam di titik komit — bukan galat, bukan insiden.
 class _Superseded implements Exception {
   const _Superseded();
+}
+
+/// Ronde Fase Tangga (8116, T5): tangga dipotong di pintu karena vonis
+/// suspect segar dari episode niat berjalan masih berlaku — bukan galat
+/// bangun sumber; pernyataan gagal diantrekan ke mesin L-10.
+class _SuspectDoorCut implements Exception {
+  const _SuspectDoorCut();
+}
+
+/// Pembungkus galat bermuatan provenans (trek penghasil, generasi, asal pintu)
+/// agar pemulihan tidak menghukum trek baru atas galat trek yang sudah kalah.
+class _AttributedError implements Exception {
+  final Object cause;
+  final String? trackKey;
+  final int? gen;
+  final bool isDoorCut;
+  final bool userCommand;
+  const _AttributedError(
+    this.cause, {
+    required this.trackKey,
+    required this.gen,
+    this.isDoorCut = false,
+    this.userCommand = false,
+  });
+
+  @override
+  String toString() => cause.toString();
+}
+
+/// Penjaga kebersihan cap pada [onRungFailed]: lewati penulisan cap bila gagal
+/// disebabkan interupsi, pembatalan, supersesi, atau trek tidak lagi aktif.
+bool shouldSkipRungFailureCap({
+  required bool isInterruption,
+  required bool isAbort,
+  required bool superseded,
+  required bool trackMatchesCurrent,
+}) => isInterruption || isAbort || superseded || !trackMatchesCurrent;
+
+/// Penentu apakah galat bermuatan provenans berasal dari muat yang terkalahkan.
+bool isAttributedLoadSuperseded({
+  required String? producingKey,
+  required String? currentKey,
+  required int? errorGen,
+  required int currentGen,
+}) {
+  if (currentKey == null) return true;
+  if (producingKey != null && producingKey != currentKey) return true;
+  if (errorGen != null && errorGen != currentGen) return true;
+  return false;
+}
+
+/// Pengelompok kelas batal tangga muat: supersesi maupun interupsi pemain
+/// menghentikan panjat anak tangga seketika.
+bool isLadderAbortError(Object e) =>
+    e is _Superseded || e is DirectSuperseded || isInterruptionError(e);
+
+/// Penentu apakah anggaran coba-ulang trek boleh dihapus karena pemain sudah
+/// benar-benar berbunyi pada sumber terkomit yang sesuai.
+bool shouldResetRetryBudgetOnSound({
+  required bool playing,
+  required bool ready,
+  required int positionMs,
+  required bool matchesCommittedTrack,
+  required bool installBusy,
+}) =>
+    playing &&
+    ready &&
+    positionMs > 0 &&
+    matchesCommittedTrack &&
+    !installBusy;
+
+/// Penilai tutup buku trek berbasis kunci mulai agar trek yang dipotong pintu
+/// atau tidak pernah mulai berbunyi tidak mewarisi durasi dengar trek lama.
+({int listenedMs, bool shouldLog}) evaluateTrackClose({
+  required TrackKey closingKey,
+  required TrackKey? startedKey,
+  required DateTime startedAt,
+  required DateTime now,
+}) {
+  if (startedKey == null || startedKey != closingKey) {
+    return const (listenedMs: 0, shouldLog: false);
+  }
+  final ms = now.difference(startedAt).inMilliseconds;
+  return (listenedMs: ms < 0 ? 0 : ms, shouldLog: true);
+}
+
+/// Pemilih posisi snapshot sesi agar kunci trek dan posisinya selalu berasal
+/// dari trek yang sama (mengembalikan 0 selama jendela pasang tak terkomit).
+int resolveSnapshotPositionMs({
+  required String? currentKey,
+  required String? committedKey,
+  required bool hasAudioSource,
+  required int livePositionMs,
+  required int lastPositionMs,
+  required bool installBusy,
+  required int? pendingRestoreSeekMs,
+}) {
+  if (currentKey == null) return 0;
+  if (committedKey == null && pendingRestoreSeekMs != null) {
+    return pendingRestoreSeekMs > 0 ? pendingRestoreSeekMs : 0;
+  }
+  if (committedKey != currentKey || installBusy) return 0;
+  if (hasAudioSource && livePositionMs > 0) return livePositionMs;
+  return lastPositionMs > 0 ? lastPositionMs : 0;
+}
+
+/// Penilai murni status suspect jaringan (mengecualikan trek lokal & unduhan).
+bool isNetworkSuspectAt({
+  required DateTime? lastRejectAt,
+  required bool offlinePlayable,
+  required DateTime now,
+}) {
+  if (lastRejectAt == null || offlinePlayable) return false;
+  return now.difference(lastRejectAt) <= const Duration(seconds: 60);
+}
+
+/// Penyimpan FIFO penanda target skip gapless (berbatas 32 entri, umur < 5 dtk)
+/// agar rentetan skip cepat tidak menimpa penanda lebih awal.
+class SkipTargetMarks {
+  static const Duration freshness = Duration(seconds: 5);
+  static const int maxEntries = 32;
+  final List<({TrackKey key, DateTime at})> _marks = [];
+
+  void _prune(DateTime now) {
+    _marks.removeWhere((m) => now.difference(m.at) >= freshness);
+  }
+
+  void record(TrackKey key, DateTime now) {
+    _prune(now);
+    if (_marks.length >= maxEntries) _marks.removeAt(0);
+    _marks.add((key: key, at: now));
+  }
+
+  /// Konsumsi penanda tertua yang cocok beserta penanda terdahulu yang
+  /// terlewati oleh koalesensi; kembalikan true bila cocok dengan skip perintah.
+  bool consume(TrackKey arrivedKey, DateTime now) {
+    _prune(now);
+    final idx = _marks.indexWhere((m) => m.key == arrivedKey);
+    if (idx < 0) return false;
+    _marks.removeRange(0, idx + 1);
+    return true;
+  }
+
+  void clear() => _marks.clear();
+}
+
+/// Jangkar skip gapless (B-22): target lompatan Next yang dimajukan
+/// secara SINKRON oleh setiap ketukan, sebelum seek apa pun mendarat.
+///
+/// Akar cacat: cabang hasNext skipToNext menghitung tujuannya dari
+/// engine.current / effectiveQueue.first — keduanya belum berpindah
+/// selama seek sebelumnya masih terbang, jadi ketukan ke-2..N
+/// menarget transisi yang sama dan tertelan (rentetan 5×@150 ms
+/// hanya maju 2 trek; 6×@1 dtk hanya 1). Jangkar ini adalah padanan
+/// gapless dari takeNextForCrossfade: keadaan logis yang maju di
+/// titik ketuk, dikejar pemain secara asinkron.
+///
+/// Koordinat jangkar: kunci trek + indeksnya di daftar jendela
+/// [_sourceTracks] (stabil selama jendela tidak dibangun ulang —
+/// daftar hanya tumbuh di ekor) + posisinya di antrean efektif
+/// (untuk target di luar jendela). Keabsahan terikat generasi putar
+/// dan identitas objek daftar jendela: perintah lain yang mengklaim
+/// generasi, atau bangun ulang jendela, membatalkan jangkar.
+class GaplessSkipAnchor {
+  TrackKey? key;
+  int windowIndex = -1;
+  int queuePos = -1;
+  int gen = -1;
+  List<Track>? window;
+  bool resume = false;
+
+  bool get isSet => key != null;
+
+  void clear() {
+    key = null;
+    windowIndex = -1;
+    queuePos = -1;
+    gen = -1;
+    window = null;
+    resume = false;
+  }
+
+  /// Keabsahan di sisi pengejar: generasi & jendela yang sama, dan
+  /// (bila di dalam jendela) kunci di indeks itu masih kunci jangkar.
+  bool isValidForChase({
+    required int currentGen,
+    required List<Track> windowNow,
+  }) {
+    if (!isSet || gen != currentGen) return false;
+    if (!identical(window, windowNow)) return false;
+    if (windowIndex >= 0) {
+      if (windowIndex >= windowNow.length) return false;
+      if (windowNow[windowIndex].key != key) return false;
+    }
+    return true;
+  }
+
+  /// Majukan jangkar tepat satu ketukan. [validGen] adalah _playGen
+  /// SEBELUM klaim ketukan ini (keabsahan jangkar lama); [stampGen]
+  /// adalah generasi yang akan diklaim ketukan ini. Mengembalikan
+  /// target baru; [pastEnd] true bila basis terpetakan tetapi tak
+  /// ada trek sesudahnya (jangkar tak berubah); keduanya null/false
+  /// bila basis tak terpetakan (pemanggil memakai jalur warisan).
+  ({Track? target, bool wasValid, bool pastEnd}) advance({
+    required int validGen,
+    required int stampGen,
+    required List<Track> windowNow,
+    required int bookedIndex,
+    required List<Track> effectiveQueue,
+    required bool resumeOnCreate,
+  }) {
+    var valid = false;
+    if (isSet && gen == validGen && identical(window, windowNow)) {
+      if (windowIndex >= 0) {
+        // Jangkar dalam jendela: gugur bila sudah tercapai/terlewati
+        // (pendaratan alami menyusul) atau isinya bergeser.
+        valid = windowIndex > bookedIndex &&
+            windowIndex < windowNow.length &&
+            windowNow[windowIndex].key == key;
+      } else {
+        // Jangkar luar jendela: posisi antreannya harus masih menunjuk
+        // kunci yang sama dan belum menjadi trek berjalan.
+        valid = queuePos >= 0 &&
+            queuePos < effectiveQueue.length &&
+            effectiveQueue[queuePos].key == key;
+      }
+    }
+    final baseIndex = valid ? windowIndex : bookedIndex;
+    if (!valid && bookedIndex < 0) {
+      return (target: null, wasValid: false, pastEnd: false);
+    }
+    Track? target;
+    var targetWindowIndex = -1;
+    var targetQueuePos = -1;
+    if (valid && windowIndex < 0) {
+      // Basis jangkar luar jendela: penerusnya di antrean efektif.
+      final succ = queuePos + 1;
+      if (succ < effectiveQueue.length) {
+        target = effectiveQueue[succ];
+        targetQueuePos = succ;
+      }
+    } else if (baseIndex + 1 < windowNow.length) {
+      targetWindowIndex = baseIndex + 1;
+      target = windowNow[targetWindowIndex];
+      targetQueuePos = targetWindowIndex - bookedIndex - 1;
+    } else if (valid) {
+      // Jangkar di tepi jendela: penerusnya di antrean efektif.
+      // Posisi antrean dihitung ulang dari indeks terbukukan SAAT INI
+      // (queuePos tercap bisa basi sesudah pendaratan di tengah burst).
+      final succ = windowIndex - bookedIndex;
+      if (succ >= 0 && succ < effectiveQueue.length) {
+        target = effectiveQueue[succ];
+        targetQueuePos = succ;
+      }
+    } else {
+      // Basis trek berjalan: penerus pertamanya.
+      if (effectiveQueue.isNotEmpty) {
+        target = effectiveQueue.first;
+        targetQueuePos = 0;
+      }
+    }
+    if (target == null) {
+      // Mentok: jangkar tak berubah — TETAPI gennya dicap ulang ke
+      // ketukan ini. Ketukan mentok tetap mengklaim generasi di
+      // pemanggil; tanpa cap ulang, ketukan berikutnya membaca
+      // jangkar sebagai basi dan berbalik menarget trek jangkar itu
+      // sendiri dari indeks terbukukan yang tertinggal.
+      if (valid) gen = stampGen;
+      return (target: null, wasValid: valid, pastEnd: true);
+    }
+    if (!valid) resume = resumeOnCreate;
+    key = target.key;
+    windowIndex = targetWindowIndex;
+    queuePos = targetQueuePos;
+    gen = stampGen;
+    window = windowNow;
+    return (target: target, wasValid: valid, pastEnd: false);
+  }
+}
+
+/// Penentu keabsahan penerapan edit bedah ekor sesudah await resolusi anak.
+bool canApplySurgicalTailEdits({
+  required bool xfMode,
+  required bool sameSource,
+  required bool sameGen,
+  required bool sameMutVersion,
+  required bool indexValid,
+  required bool sameCurrentIndex,
+  required bool sameCurrentKey,
+}) =>
+    !xfMode &&
+    sameSource &&
+    sameGen &&
+    sameMutVersion &&
+    indexValid &&
+    sameCurrentIndex &&
+    sameCurrentKey;
+
+/// Penjaga atribusi durasi mode crossfade agar durasi trek lama tidak menempel
+/// ke trek baru selama jendela pemasangan.
+bool canAttributeCrossfadeDuration({
+  required bool xfMode,
+  required bool installBusy,
+  required TrackKey? currentKey,
+  required String? committedKey,
+}) =>
+    xfMode &&
+    !installBusy &&
+    currentKey != null &&
+    committedKey == currentKey.toString();
+
+/// Penentu apakah [_xfAdvanceAfterEnd] harus gugur sesudah await isi ulang.
+bool shouldAbortAfterRefill({
+  required bool xfMode,
+  required int entryGen,
+  required int currentGen,
+  required int entrySessionId,
+  required int currentSessionId,
+  required TrackKey? entryKey,
+  required TrackKey? currentKey,
+  required RepeatMode repeat,
+  required bool ramping,
+  required bool stillCompleted,
+}) =>
+    !xfMode ||
+    entryGen != currentGen ||
+    entrySessionId != currentSessionId ||
+    entryKey == null ||
+    currentKey != entryKey ||
+    repeat == RepeatMode.one ||
+    ramping ||
+    !stillCompleted;
+
+/// Arah perpindahan indeks gapless untuk membedakan transisi trek berkunci sama.
+enum IndexTransitionDirection { none, forward, backward }
+
+IndexTransitionDirection classifyGaplessIndexTransition({
+  required int prevIndex,
+  required int newIndex,
+  required TrackKey? currentKey,
+  required TrackKey targetKey,
+}) {
+  if (prevIndex >= 0 && newIndex != prevIndex) {
+    return newIndex > prevIndex
+        ? IndexTransitionDirection.forward
+        : IndexTransitionDirection.backward;
+  }
+  if (currentKey != null && currentKey != targetKey) {
+    return IndexTransitionDirection.forward;
+  }
+  return IndexTransitionDirection.none;
 }
 
 /// Pemetaan mode acak engine → mode acak audio_service (satu-satunya
@@ -179,6 +536,234 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   String? pendingTransitionMode;
   double crossfadeSecs = 6;
 
+  // ---------- Ronde C4: Potong Hening + Teach-Once ----------
+  /// Saklar `silence.enabled` (bawaan MENYALA, RANCANG §5) dan
+  /// kepekaan `silence.sensitivity` (bawaan Sedang). Dimuat bootstrap
+  /// dari pref; diubah lewat [setSilenceEnabled]/[setSilenceSensitivity].
+  bool silenceEnabled = true;
+  SilenceSensitivity silenceSensitivity = SilenceSensitivity.medium;
+
+  late final SilenceAnalyzer silenceAnalyzer = SilenceAnalyzer(db);
+
+  // ---------- Ronde C3: AutoEQ ----------
+  /// Saklar `audiofx.auto` (bawaan MATI, RANCANG-C3 §11.2). Dimuat
+  /// bootstrap dari pref; diubah lewat [setAutoEqEnabled]. Kurva per
+  /// trek tersimpan di DB v13 (`track_autoeq`) lewat analyzer yang
+  /// sama dengan analisis hening.
+  bool autoEqEnabled = false;
+
+  Future<void> setAutoEqEnabled(bool on) async {
+    autoEqEnabled = on;
+    await db.setPref('audiofx.auto', on);
+    // Terapkan ulang kurva efektif trek berbunyi ke kedua sesi.
+    final cur = engine.current;
+    if (cur != null) unawaited(_autoEqOnTrackStarted(cur));
+  }
+
+  final SilenceCutEngine _silenceEngine = SilenceCutEngine();
+  Timer? _silenceTimer;
+  final Set<TrackKey> _silencePlanLoading = {};
+
+  /// Rencana berjalan mesin potong (untuk lembar ajaran & diagnostik).
+  SilenceCutEngine get silenceEngine => _silenceEngine;
+
+  /// Sumber berkas trek untuk analisis: unduhan lewat peta localPath,
+  /// lokal lewat playableRef; aliran (tanpa berkas) → null.
+  String? silenceSourceFor(Track t) =>
+      downloadedPaths[t.key] ??
+      (t.providerId == 'local' ? t.playableRef : null);
+
+  Future<void> setSilenceEnabled(bool on) async {
+    silenceEnabled = on;
+    await db.setPref('silence.enabled', on);
+    if (!on) {
+      // Saklar mati membatalkan rencana trek berjalan seketika.
+      _silenceEngine.clear();
+      _silenceTimer?.cancel();
+      _silenceTimer = null;
+    } else {
+      final cur = engine.current;
+      if (cur != null) unawaited(_silenceOnTrackStarted(cur));
+    }
+  }
+
+  Future<void> setSilenceSensitivity(SilenceSensitivity s) async {
+    silenceSensitivity = s;
+    await db.setPref('silence.sensitivity', s.prefValue);
+    // Hitung ulang rencana trek berjalan dari jendela tersimpan —
+    // tanpa dekode ulang (pemuatan rencana memang dari DB).
+    final cur = engine.current;
+    if (cur != null && silenceEnabled) {
+      _silenceEngine.clear();
+      unawaited(_silenceOnTrackStarted(cur, applyHead: false));
+    }
+  }
+
+  /// Muat ulang rencana potong trek berjalan (dipakai lembar ajaran
+  /// sesudah ajaran disimpan/diubah/dihapus). Kepala tidak diterapkan
+  /// ulang — instans ini sudah berjalan.
+  Future<void> refreshSilencePlan() async {
+    if (!silenceEnabled) return;
+    final cur = engine.current;
+    if (cur == null) return;
+    _silenceEngine.clear();
+    await _silenceOnTrackStarted(cur, applyHead: false);
+  }
+
+  /// Muat rencana efektif untuk trek yang mulai berbunyi, picu
+  /// analisis latar bila trek berberkas belum punya analisis sah,
+  /// lalu terapkan potong kepala bila posisi masih di dalam kepala.
+  Future<void> _silenceOnTrackStarted(Track t,
+      {bool applyHead = true}) async {
+    if (!silenceEnabled || _silenceEngine.disabledByErrors) return;
+    if (_silencePlanLoading.contains(t.key)) return;
+    _silencePlanLoading.add(t.key);
+    try {
+      final source = silenceSourceFor(t);
+      var res = await silenceAnalyzer.effectivePlan(
+          t, source, silenceSensitivity);
+      if (res.analysisState == 'belum' && source != null) {
+        // Trek berberkas tanpa analisis sah mulai diputar → analisis
+        // dipicu (pemicu b RANCANG §1). Keputusan rancangan BARU
+        // (Paket C Butir 1, menggantikan aturan RANCANG §1 "berlaku
+        // mulai putaran berikutnya"): rencana yang selesai di tengah
+        // putaran trek yang sama DIPASANG untuk instans berjalan di
+        // bawah — daerah yang awalnya masih di depan diterapkan oleh
+        // pemantau; kepala ditangani _silenceApplyHead (posisi masih
+        // di dalam kepala → lompat maju ke akhir kepala; momen kepala
+        // sudah lewat → ditandai terapan tanpa seek mundur).
+        final ok = await silenceAnalyzer.analyzeAndStore(t, source);
+        if (ok && engine.current?.key == t.key) {
+          res = await silenceAnalyzer.effectivePlan(
+              t, source, silenceSensitivity);
+        }
+      } else if (res.analysisState == 'basi' && source != null) {
+        // Sidik tak cocok: analisis gugur; analisis ulang di latar,
+        // selama itu trek TANPA potong.
+        unawaited(silenceAnalyzer.analyzeAndStore(t, source));
+        res = (
+          plan: const EffectiveSilencePlan([], 'kosong'),
+          analysisState: res.analysisState,
+          windowsDb: res.windowsDb
+        );
+      }
+      if (engine.current?.key != t.key) return;
+      if (!silenceEnabled) return;
+      _silenceEngine.install(t, res.plan.regions, res.plan.source);
+      _ensureSilenceMonitor();
+      if (applyHead) await _silenceApplyHead(t);
+    } catch (e) {
+      _silenceRegisterError('muat-rencana', t, e);
+    } finally {
+      _silencePlanLoading.remove(t.key);
+    }
+  }
+
+  /// Potong kepala: seek ke titik potong sekali per instans trek,
+  /// hanya bila posisi kini masih sebelum titik potong.
+  Future<void> _silenceApplyHead(Track t) async {
+    final head = _silenceEngine.headRegion;
+    if (head == null || _silenceEngine.headApplied) return;
+    if (_silenceEngine.key != t.key) return;
+    try {
+      final pos = _activePlayer.position.inMilliseconds;
+      if (pos >= head.endMs) {
+        _silenceEngine.headApplied = true;
+        return;
+      }
+      _silenceEngine.headApplied = true;
+      await _activePlayer.seek(Duration(milliseconds: head.endMs));
+      _silenceEngine.syncPosition(head.endMs);
+      Observability.instance.log(
+        'potong-hening',
+        '"${t.title}": kepala ${head.startMs}-${head.endMs} ms '
+            '(${_silenceEngine.source})',
+      );
+    } catch (e) {
+      _silenceRegisterError('kepala', t, e);
+    }
+  }
+
+  void _ensureSilenceMonitor() {
+    _silenceTimer ??= Timer.periodic(
+      const Duration(milliseconds: 200),
+      (_) => _silenceTick(),
+    );
+  }
+
+  void _silenceRegisterError(String tahap, Track? t, Object e) {
+    final dead = _silenceEngine.registerError();
+    Observability.instance.log(
+      'potong-hening-gagal',
+      '"${t?.title}": $tahap — $e'
+          '${dead ? ' — mesin potong mati sesi ini (3 galat)' : ''}',
+    );
+    if (dead) {
+      _silenceEngine.clear();
+      _silenceTimer?.cancel();
+      _silenceTimer = null;
+    }
+  }
+
+  /// Satu detak pemantau potong (200 ms): daerah tengah menembak seek
+  /// ke akhir daerah; daerah ekor pada mode gapless menembak seek ke
+  /// akhir durasi. Mode crossfade tidak menembak ekor di sini —
+  /// monitor crossfade memakai akhir efektif (lihat _xfTick).
+  void _silenceTick() {
+    if (!silenceEnabled || !_silenceEngine.active) return;
+    if (_xfRamping) return; // tanpa aksi potong selama ramp
+    final p = _activePlayer;
+    if (!p.playing) {
+      _silenceEngine.syncPosition(p.position.inMilliseconds);
+      return;
+    }
+    final t = engine.current;
+    if (t == null || _silenceEngine.key != t.key) return;
+    final region = _silenceEngine.feed(p.position.inMilliseconds);
+    if (region == null) return;
+    _silenceEngine.firedRegionStarts.add(region.startMs);
+    if (region.kind == SilenceKind.tail && _xfMode) return;
+    // Pagar buffer untuk target aliran: target belum ter-buffer →
+    // lewatkan sekali ini + catat (tidak ada jeda paksa).
+    final targetMs = region.kind == SilenceKind.tail
+        ? (p.duration?.inMilliseconds ?? region.endMs)
+        : region.endMs;
+    if (silenceSourceFor(t) == null &&
+        p.bufferedPosition.inMilliseconds < targetMs) {
+      Observability.instance.log(
+        'potong-hening',
+        '"${t.title}": ${region.kind.name} ${region.startMs}-${region.endMs} ms '
+            'dilewatkan — target belum ter-buffer (${_silenceEngine.source})',
+      );
+      return;
+    }
+    unawaited(() async {
+      try {
+        await p.seek(Duration(milliseconds: targetMs));
+        _silenceEngine.syncPosition(targetMs);
+        Observability.instance.log(
+          'potong-hening',
+          '"${t.title}": ${region.kind.name} ${region.startMs}-${region.endMs} ms '
+              '(${_silenceEngine.source})',
+        );
+      } catch (e) {
+        _silenceRegisterError(region.kind.name, t, e);
+      }
+    }());
+  }
+
+  /// Akhir efektif trek berjalan untuk monitor crossfade: awal ekor
+  /// potong (bila rencana trek berjalan punya ekor), selain itu durasi
+  /// pemain apa adanya.
+  Duration _silenceEffectiveDuration(Duration raw) {
+    if (!silenceEnabled || !_silenceEngine.active) return raw;
+    if (_silenceEngine.key != engine.current?.key) return raw;
+    final tail = _silenceEngine.tailRegion;
+    if (tail == null) return raw;
+    final eff = Duration(milliseconds: tail.startMs);
+    return eff < raw ? eff : raw;
+  }
+
   bool get _xfMode =>
       transitionMode == 'crossfade' && pendingTransitionMode != 'gapless';
 
@@ -194,11 +779,50 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   /// menaiki tangga). Ramp untuk trek sehat tidak berubah sama sekali.
   bool _xfPreloadDegraded = false;
   bool _xfRamping = false;
+
+  /// Ronde 8104 (X1): cap waktu mulai jendela pemasangan trek crossfade
+  /// ([_xfPlayCurrent] berjalan). Selama jendela ini kunci engine sudah
+  /// beralih ke trek baru tetapi pemain aktif masih memegang posisi/
+  /// durasi trek lama (keadaan completed) sampai sumber baru terpasang —
+  /// sampel detektor ulang dari jendela ini adalah pasangan racun
+  /// (kunci baru, posisi/durasi lama) yang mempersenjatai lalu menembak
+  /// semu (bukti bangku id 1836–1838; semalam id 850). [_repeatTick]
+  /// menahan umpan + mereset detektor selama cap ini segar; cap kedaluwarsa
+  /// sendiri sesudah 60 dtk agar jendela yang clear-nya terlewat (galat
+  /// tangga terlempar keluar) tidak melumpuhkan detektor selamanya.
+  DateTime? _xfInstallSince;
+  int? _xfInstallGen;
+
+  bool get _xfInstallBusy {
+    final since = _xfInstallSince;
+    if (since == null) return false;
+    if (DateTime.now().difference(since).inSeconds >= 60) {
+      _xfInstallSince = null;
+      _xfInstallGen = null;
+      return false;
+    }
+    return true;
+  }
   DateTime _xfRampStart = DateTime.fromMillisecondsSinceEpoch(0);
+
+  /// Ronde Bedah Sesi: kunci trek masuk + generasi
+  /// perintah saat ramp MULAI — komit ramp/tukar dibatalkan bila
+  /// generasi sudah berganti atau kuncinya bukan lagi yang dipasang
+  /// ramp itu.
+  TrackKey? _xfRampIncomingKey;
+  int? _xfRampGen;
   double _xfRampSecs = 6;
   Timer? _xfMonitorTimer;
   Timer? _xfRampTimer;
   TrackKey? _xfPreloadFailedKey;
+
+  /// Ronde 8105 (B-P1): kapan preload kepala ini terakhir gagal +
+  /// berapa kali sudah dicoba ulang — disiplin coba-ulang terjadwal
+  /// (maks 3 per kepala, jeda ≥4 dtk; lihat [preloadRetryDue]).
+  /// Penghitung direset saat kepala gagal BERGANTI; dibersihkan
+  /// bersama kunci gagal oleh _xfPlayCurrent.
+  DateTime? _xfPreloadFailedAt;
+  int _xfPreloadRetryCount = 0;
 
   /// Kunci trek yang preload-nya SEDANG berjalan. Tanpa penjaga ini,
   /// _xfTick (200 mdtk) menembakkan preload baru untuk kepala yang sama
@@ -349,6 +973,14 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       _repeatDetector.reset();
       return;
     }
+    // Ronde 8104 (X1): jendela pemasangan crossfade — sampel pemain
+    // belum menggambarkan trek berjalan (lihat [_xfInstallSince]);
+    // tahan umpan dan bersihkan persenjataan apa pun agar tembakan
+    // semu tidak membuang trek yang baru mulai.
+    if (_xfMode && _xfInstallBusy) {
+      _repeatDetector.reset();
+      return;
+    }
     final p = _activePlayer;
     final decision = _repeatDetector.feed(
       key: cur.key.toString(),
@@ -464,6 +1096,21 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   /// Normalisasi menyala: volume tiap lagu dikali gain per-lagunya.
   bool normalizationOn = false;
 
+  /// Kait cangkang (Ronde 8103, C2): dipanggil saat kebutuhan
+  /// Visualizer dari konsumen normalisasi berubah menjadi BUTUH —
+  /// yaitu saklar nyala dan trek LOKAL sedang berbunyi (satu-satunya
+  /// keadaan di mana normalisasi masih mengukur lewat Visualizer).
+  /// Cangkang menyambungkannya ke aliran permintaan izin mikrofon
+  /// malasnya; kebijakan izin tetap milik cangkang, handler hanya
+  /// menyatakan kebutuhan. Trek katalog tidak pernah memicu kait
+  /// ini — normalisasinya dari metadata, tanpa mikrofon.
+  void Function()? onMicForVisualizerWanted;
+
+  /// Nilai want Visualizer-normalisasi terakhir yang ditegakkan
+  /// (penjaga flip [_refreshNormalizationVisWant]): sinkronisasi
+  /// sesi hanya berjalan saat want BERUBAH, bukan tiap ganti trek.
+  bool? _normVisWant;
+
   /// Napas ambien (U1) meminta Visualizer: konsumen KEDUA aliran RMS.
   /// Ditulis cangkang aplikasi dari keadaan tema (tema hidup && napas
   /// hidup && bukan Kurangi Efek). Visualizer menyala bila normalisasi
@@ -482,11 +1129,34 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   bool waveformVisWanted = false;
 
   /// Apakah Visualizer dibutuhkan sesi mana pun saat ini.
+  /// Ronde 8103 (C2): suara konsumen normalisasi bukan lagi saklar
+  /// itu sendiri — hanya "saklar nyala DAN trek lokal berbunyi"
+  /// (predikat [normalizationWantsVisualizer]); trek katalog
+  /// dinormalisasi dari metadata dan tidak menyalakan Visualizer.
   bool get _visNeeded => visualizerNeeded(
-    normalizationOn: normalizationOn,
+    normalizationOn: normalizationWantsVisualizer(
+      normalizationOn: normalizationOn,
+      currentProviderId: engine.current?.providerId,
+    ),
     breathWanted: breathVisWanted,
     waveformWanted: waveformVisWanted,
   );
+
+  /// Tegakkan ulang suara Visualizer-normalisasi untuk trek yang
+  /// berbunyi saat ini (Ronde 8103): hanya bekerja saat want
+  /// BERUBAH (penjaga flip) — menyalakan kait izin cangkang saat
+  /// want naik, dan menyelaraskan sesi lewat rantai terserialisasi
+  /// yang sama. Dipanggil dari corong ganti-trek & setNormalization.
+  void _refreshNormalizationVisWant() {
+    final want = normalizationWantsVisualizer(
+      normalizationOn: normalizationOn,
+      currentProviderId: engine.current?.providerId,
+    );
+    if (_normVisWant == want) return;
+    _normVisWant = want;
+    if (want) onMicForVisualizerWanted?.call();
+    unawaited(_syncVisualizer());
+  }
 
   /// Rantai serialisasi sinkronisasi Visualizer (Ronde 8050):
   /// semua jalur yang menyentuh keadaan Visualizer — gerbang
@@ -506,14 +1176,17 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   /// penjaga kesehatan) menghentikan dulu lalu memulai lagi —
   /// obat untuk Visualizer yang menempel tetapi berhenti mengalir
   /// di perangkat.
-  Future<void> _syncVisualizer({bool forceRestart = false}) {
+  Future<VisSyncResult> _syncVisualizer({bool forceRestart = false}) {
     final run = _visSyncChain.then(
       (_) => _syncVisualizerNow(forceRestart: forceRestart),
     );
-    _visSyncChain = run.catchError((_) {});
+    _visSyncChain = run.then((_) {}).catchError((_) {});
     return run;
   }
 
+  /// Hasil satu putaran sinkronisasi Visualizer (Ronde 8105, A-P2/A-P3):
+  /// sesi mana yang berhasil dimulai/dihentikan — bukti penegasan,
+  /// bukan sekadar "sudah dipanggil".
   /// Kunci kegagalan mulai Visualizer terakhir yang SUDAH dicatat
   /// (Ronde 8064): kegagalan yang sama persis (sesi + alasan) tidak
   /// dicatat berulang — dalam keadaan izin mikrofon tertolak,
@@ -523,14 +1196,26 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   /// sesudah gagal tetap tercatat lewat kunci yang berubah/terhapus.
   String? _lastVisFailKey;
 
-  Future<void> _syncVisualizerNow({bool forceRestart = false}) async {
+  Future<VisSyncResult> _syncVisualizerNow(
+      {bool forceRestart = false}) async {
     final on = _visNeeded;
+    final started = <int>[];
+    final failed = <int>[];
+    final stopped = <int>[];
     for (final id in audioSessionIds) {
       if (id == null) continue;
       if (on) {
-        if (forceRestart) await _fx.visStop(id);
-        final ok = await _fx.visStart(id);
+        // Ronde 8105 (A-P2): penegasan atomik — lepas+buat+aktifkan
+        // dalam SATU panggilan kanal (visRestart), bukan stop lalu
+        // start terpisah dengan celah await di antaranya. visStart
+        // natif dulu no-op-true bila sesi sudah di peta (bedah A-K2):
+        // "berhasil" semu itu yang membuat penjaga mengira rantai
+        // pulih padahal Visualizer-nya tak pernah dibuat ulang.
+        final ok = forceRestart
+            ? await _fx.visRestart(id)
+            : await _fx.visStart(id);
         if (!ok) {
+          failed.add(id);
           final failKey = '$id|${_fx.lastVisError ?? ''}';
           if (failKey != _lastVisFailKey) {
             _lastVisFailKey = failKey;
@@ -539,14 +1224,20 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
               'sesi $id (gerbang konsumen): ${_fx.lastVisError ?? 'alasan tak terbaca'}',
             );
           }
-        } else if (_lastVisFailKey != null &&
-            _lastVisFailKey!.startsWith('$id|')) {
-          _lastVisFailKey = null;
+        } else {
+          started.add(id);
+          if (_lastVisFailKey != null &&
+              _lastVisFailKey!.startsWith('$id|')) {
+            _lastVisFailKey = null;
+          }
         }
       } else {
         await _fx.visStop(id);
+        stopped.add(id);
       }
     }
+    return VisSyncResult(
+        started: started, failed: failed, stopped: stopped);
   }
 
   /// Tegaskan ulang Visualizer dari luar handler (Ronde 8064):
@@ -561,6 +1252,17 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   /// pendengar alirannya — sumber yang sama dengan perekam).
   DateTime? _lastRmsAt;
 
+  /// Ronde 8105 (A-P1): detak RMS PER SESI. Detak global di atas
+  /// tidak bisa membedakan "sesi yang berbunyi mati" dari "sesi diam
+  /// masih berdetak" — dua Visualizer hidup bersamaan (crossfade) dan
+  /// sesi preload/idle yang berdetak menyegarkan detak global padahal
+  /// sesi berbunyi sudah berhenti mengalir (bedah A-K1; bangku 8105 §4:
+  /// RMS "lain" 238–1285 peristiwa berdampingan dengan "aktif").
+  /// Penjaga kini menilai usia detak SESI AKTIF saja (lihat
+  /// [rmsHeartbeatAgeMs]); detak global tinggal sebagai cadangan bila
+  /// sesi aktif tak dikenal.
+  final Map<int, DateTime> _lastRmsAtBySession = {};
+
   /// Penegasan ulang terakhir oleh penjaga (untuk jeda pendinginan).
   DateTime? _lastVisReassertAt;
 
@@ -569,10 +1271,20 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   /// ('vis-jaga-ulang'), agar perilaku perangkat terbukti dari angka.
   int visReassertCount = 0;
 
+  /// Tanda tangan hasil penegasan terakhir (untuk "detail penuh bila
+  /// hasil berubah" — Ronde 8105, A-P3).
+  String? _lastVisReassertSignature;
+
   Timer? _visWatchdogTimer;
 
   /// Catat satu detak RMS (dipanggil cangkang per peristiwa).
-  void noteRmsHeartbeat() => _lastRmsAt = DateTime.now();
+  /// [sessionId] = sesi pemilik peristiwa (null bila tak dikenal —
+  /// dicatat ke detak global saja).
+  void noteRmsHeartbeat([int? sessionId]) {
+    final now = DateTime.now();
+    _lastRmsAt = now;
+    if (sessionId != null) _lastRmsAtBySession[sessionId] = now;
+  }
 
   /// Nyalakan penjaga berkala: selama gerbang menyatakan Visualizer
   /// dibutuhkan dan pemain berbunyi tetapi RMS diam melewati ambang
@@ -584,12 +1296,18 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     _visWatchdogTimer?.cancel();
     _visWatchdogTimer = Timer.periodic(const Duration(seconds: 5), (_) {
       final now = DateTime.now();
+      // Ronde 8105 (A-P1): usia detak dihitung dari SESI AKTIF saja —
+      // detak sesi lain tidak boleh menutupi kematian sesi berbunyi.
+      final msSinceLastRms = rmsHeartbeatAgeMs(
+        bySession: _lastRmsAtBySession,
+        activeSessionId: activeAudioSessionId,
+        fallbackLastRmsAt: _lastRmsAt,
+        now: now,
+      );
       final due = visWatchdogDue(
         needed: _visNeeded,
         playing: _player.playing || _playerB.playing,
-        msSinceLastRms: _lastRmsAt == null
-            ? null
-            : now.difference(_lastRmsAt!).inMilliseconds,
+        msSinceLastRms: msSinceLastRms,
         msSinceLastReassert: _lastVisReassertAt == null
             ? null
             : now.difference(_lastVisReassertAt!).inMilliseconds,
@@ -597,12 +1315,36 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       if (!due) return;
       _lastVisReassertAt = now;
       visReassertCount++;
-      Observability.instance.log(
-        'vis-jaga-ulang',
-        'RMS diam padahal gerbang butuh & pemain berbunyi — '
-            'Visualizer ditegaskan ulang (ke-$visReassertCount)',
-      );
-      unawaited(_syncVisualizer(forceRestart: true));
+      final n = visReassertCount;
+      // Ronde 8105 (A-P3): penegasan dicatat SESUDAH ia berjalan,
+      // dengan hasil per sesi + fxCounts — bukan sebelumnya tanpa
+      // bukti. Detail penuh pada penegasan ke-1, tiap ke-10, atau
+      // saat hasil berubah; selain itu baris ringkas.
+      unawaited(_syncVisualizer(forceRestart: true).then((r) async {
+        final counts = await _fx.fxCounts();
+        final signature =
+            'mulai:${r.started.join(',')}|gagal:${r.failed.join(',')}';
+        final fullDetail = n == 1 ||
+            n % 10 == 0 ||
+            signature != _lastVisReassertSignature;
+        _lastVisReassertSignature = signature;
+        final target = activeAudioSessionId;
+        if (fullDetail) {
+          Observability.instance.log(
+            'vis-jaga-ulang',
+            'RMS sesi aktif diam padahal gerbang butuh & pemain berbunyi — '
+                'Visualizer ditegaskan ulang (ke-$n, sesi sasaran $target): '
+                'mulai [${r.started.join(', ')}] gagal [${r.failed.join(', ')}] '
+                'fxCounts=$counts',
+          );
+        } else {
+          Observability.instance.log(
+            'vis-jaga-ulang',
+            'ditegaskan ulang (ke-$n, sesi sasaran $target): '
+                'mulai ${r.started.length} gagal ${r.failed.length}',
+          );
+        }
+      }));
     });
   }
 
@@ -626,6 +1368,11 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   final Map<TrackKey, double> _gainCache = {};
   double? _probeGain;
   TrackKey? _probeKey;
+
+  /// Kunci katalog yang ketiadaan data loudness-nya sudah dicatat
+  /// sesi ini (Ronde 8103): log `normalisasi-tanpa-data` terbit
+  /// sekali per kunci per sesi, bukan tiap muat gain.
+  final Set<TrackKey> _noLoudnessLogged = {};
 
   /// Volume yang sedang diterapkan pemain aktif (diagnostik & bukti uji).
   double get appliedVolume => _activePlayer.volume;
@@ -677,13 +1424,79 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     if (_xfMode) await _idlePlayer.setVolume(0);
   }
 
-  /// Muat gain trek dari DB ke cache (netral bila belum tercatat).
+  /// Muat gain trek ke cache (netral bila belum tercatat).
+  ///
+  /// Berkas lokal: dari `track_gains` (hasil ukur estimator) —
+  /// kontrak F2 utuh. Trek katalog (Ronde 8103, C2): dari METADATA
+  /// loudness, dengan urutan sumber (1) catatan buku format pemenang
+  /// sesi ini, (2) baris unduhan permanen, (3) baris stream_formats
+  /// yang belum kedaluwarsa. Tak ada di mana pun → 1.0 dan dicatat
+  /// sekali per sesi: trek itu tidak dinormalisasi (jujur absen —
+  /// katalog TIDAK PERNAH jatuh ke pengukuran RMS).
   Future<double> _gainFor(Track t) async {
     final cached = _gainCache[t.key];
     if (cached != null) return cached;
-    final g = await db.trackGain(t.key) ?? 1.0;
-    _gainCache[t.key] = g;
-    return g;
+    if (loudnessMeasurableFor(t.key)) {
+      final g = await db.trackGain(t.key) ?? 1.0;
+      _gainCache[t.key] = g;
+      return g;
+    }
+    var gain = metadataGainFor(_formatBook[t.key]);
+    if (gain == null) {
+      final dl = await db.downloadLoudness(t.key);
+      if (dl != null) {
+        gain = gainFromMetadataLoudness(measuredLufsFromMetadata(
+          loudnessDb: dl.loudnessDb,
+          perceptualLoudnessDb: dl.perceptualLoudnessDb,
+        ));
+      }
+    }
+    if (gain == null) {
+      for (final f in await db.cachedStreamFormats(t.key)) {
+        gain = metadataGainFor(f);
+        if (gain != null) break;
+      }
+    }
+    if (gain == null) {
+      _gainCache[t.key] = 1.0;
+      if (_noLoudnessLogged.add(t.key)) {
+        Observability.instance.log(
+          'normalisasi-tanpa-data',
+          '${t.key} "${t.title}": metadata loudness tidak ada di '
+              'buku/DB — trek berbunyi tanpa normalisasi',
+        );
+      }
+      return 1.0;
+    }
+    _gainCache[t.key] = gain;
+    return gain;
+  }
+
+  /// Sinkronkan cache gain katalog dari keadaan buku format
+  /// SESUDAH sebuah komit (Ronde 8103, C2): gain mengikuti disiplin
+  /// titik-menang yang sama dengan penanda format — corong komit
+  /// memanggil ini untuk kunci yang disentuhnya, dan nilai dibaca
+  /// dari catatan yang kini tampil di buku (untuk kunci yang sedang
+  /// berbunyi, aturan 8100 menjamin catatan itu milik instans yang
+  /// berbunyi, bukan instans lain berkunci sama). Catatan tanpa
+  /// loudness tidak menyentuh cache: loudness adalah sifat trek —
+  /// nilai yang sudah dikenal dari resolusi mana pun tetap sah.
+  void _syncCatalogGainFromBook(TrackKey key) {
+    if (loudnessMeasurableFor(key)) return; // lokal: milik estimator
+    final info = _formatBook[key];
+    final gain = metadataGainFor(info);
+    if (gain == null) return;
+    if (_gainCache[key] == gain) return;
+    _gainCache[key] = gain;
+    final measured = measuredLufsFromMetadata(
+      loudnessDb: info!.loudnessDb,
+      perceptualLoudnessDb: info.perceptualLoudnessDb,
+    );
+    Observability.instance.log(
+      'normalisasi-gain',
+      '$key metadata terukur=${measured?.toStringAsFixed(1)} LUFS '
+          'faktor=${gain.toStringAsFixed(3)}',
+    );
   }
 
   /// Probe diagnostik: paksa gain trek berjalan sementara (TIDAK disimpan) —
@@ -732,7 +1545,9 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     // Visualizer mengikuti GERBANG KONSUMEN (bukan sakelar ini saja):
     // mati di sini tidak memadamkannya bila napas masih membutuhkannya,
     // dan menyala di sini tidak perlu tahu siapa lagi yang memakai.
-    await _syncVisualizer();
+    // Ronde 8103: suara konsumen normalisasi sendiri dinilai ulang —
+    // ia hanya berbunyi bila trek lokal sedang berbunyi.
+    _refreshNormalizationVisWant();
   }
 
   /// Gain hasil ukur Visualizer untuk [key] (dipakai mulai putaran berikutnya).
@@ -749,6 +1564,17 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   /// ID sesi pemain yang SEDANG berbunyi (untuk atribusi peristiwa RMS
   /// per sesi — peristiwa Visualizer membawa sessionId-nya sendiri).
   int? get activeAudioSessionId => _activePlayer.androidAudioSessionId;
+
+  /// Durasi pemain yang sedang berbunyi, bila ia memegang SATU sumber
+  /// (mode crossfade) — cadangan perekam waveform saat durasi metadata
+  /// trek tak diketahui (Ronde 8105, A-P5). Bukti bangku §4: ei168
+  /// berbunyi 7 menit dengan durasi "–" (metadata null) → perekam
+  /// membuang SEMUA feed sebagai durasi0 → 0 writes → waveform datar;
+  /// pemainnya sendiri SUDAH tahu durasi begitu sumber terpasang.
+  /// Mode gapless TIDAK memakai ini: pemainnya memegang gabungan dan
+  /// durasinya total, bukan per trek (perekam tetap memakai metadata).
+  Duration? get soundingSingleDuration =>
+      _xfMode ? _activePlayer.duration : null;
 
   /// Kunci trek yang benar-benar dimuat pemain berbunyi pada indeks
   /// berjalannya — "trek berbunyi" versi PEMAIN, pembanding jujur bagi
@@ -768,26 +1594,166 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   }
 
   /// Terapkan setelan EQ tersimpan ke satu sesi (dipanggil saat sesi baru muncul).
-  Future<void> _applyEqToSession(int sessionId) async {
-    final enabled = await db.pref<bool>('audiofx.enabled') ?? false;
-    if (!enabled) return;
-    final preset = await db.pref<int>('audiofx.preset') ?? -1;
-    final bandsRaw = await db.pref<List>('audiofx.bands');
-    final bands = bandsRaw == null
-        ? <int>[]
-        : bandsRaw.map((e) => (e as num).toInt()).toList();
-    final ok = await _fx.eqApply(
-      sessionId: sessionId,
-      enabled: true,
-      preset: preset,
-      bandLevels: bands,
-    );
-    if (!ok) {
-      // Dulu kegagalan ini senyap total (F2 Batch 2.1): kini tercatat agar
-      // "EQ tidak jalan" di perangkat nyata punya bukti, bukan tebakan.
+  /// Ronde C3: kini pembungkus tipis di atas [_applyEffectiveEqToSession]
+  /// — resolusi untuk trek berbunyi saat ini. Dengan AutoEQ mati,
+  /// perilaku persis pra-C3.
+  Future<void> _applyEqToSession(int sessionId) =>
+      _applyEffectiveEqToSession(sessionId);
+
+  /// Trek untuk kunci [key] dari antrean penuh (null bila tak ada).
+  Track? _trackForKey(TrackKey? key) {
+    if (key == null) return null;
+    final cur = engine.current;
+    if (cur != null && cur.key == key) return cur;
+    for (final t in engine.fullQueue) {
+      if (t.key == key) return t;
+    }
+    return null;
+  }
+
+  /// Terapkan kurva EFEKTIF (resolusi [AutoEqResolver], RANCANG-C3
+  /// §6/§7) untuk [track] (bawaan: trek berbunyi saat ini) ke satu
+  /// sesi. Induk mati → tidak menerapkan apa pun (perilaku pra-C3).
+  /// Auto menyala + kurva segar + frekuensi cocok → kurva otomatis
+  /// (dijepit ke rentang perangkat sesi ini); selain itu manual.
+  /// Semua kegagalan tertangkap & tercatat — jalur AutoEQ tidak
+  /// pernah menahan atau menghentikan putar.
+  Future<void> _applyEffectiveEqToSession(
+    int sessionId, {
+    Track? track,
+  }) async {
+    try {
+      final enabled = await db.pref<bool>('audiofx.enabled') ?? false;
+      if (!enabled) return;
+      final preset = await db.pref<int>('audiofx.preset') ?? -1;
+      final bandsRaw = await db.pref<List>('audiofx.bands');
+      final bands = bandsRaw == null
+          ? <int>[]
+          : bandsRaw.map((e) => (e as num).toInt()).toList();
+      var effPreset = preset;
+      var effBands = bands;
+      if (autoEqEnabled) {
+        final t = track ?? _trackForKey(soundingKey) ?? engine.current;
+        if (t != null) {
+          final info = await _fx.eqInfo(sessionId);
+          if (info != null) {
+            AutoEqCurve? curve;
+            final src = silenceSourceFor(t);
+            if (src != null) {
+              curve = await silenceAnalyzer.validAutoEq(t, src);
+            }
+            final res = AutoEqResolver.resolve(
+              masterEnabled: true,
+              autoEnabled: true,
+              curve: curve,
+              currentFreqsHz: info.centerFreqHz,
+              manualPreset: preset,
+              manualBands: bands,
+            );
+            if (res.source == AutoEqSource.otomatis) {
+              effPreset = res.preset;
+              effBands = [
+                for (final g in res.bandLevels)
+                  g.clamp(info.minLevel, info.maxLevel),
+              ];
+            }
+          }
+        }
+      }
+      final ok = await _fx.eqApply(
+        sessionId: sessionId,
+        enabled: true,
+        preset: effPreset,
+        bandLevels: effBands,
+      );
+      if (!ok) {
+        // Dulu kegagalan ini senyap total (F2 Batch 2.1): kini tercatat agar
+        // "EQ tidak jalan" di perangkat nyata punya bukti, bukan tebakan.
+        Observability.instance.log(
+          'eq-terapkan-gagal',
+          'sesi $sessionId — Equalizer menolak dibuat/diterapkan pada sesi pemain.',
+        );
+      }
+    } catch (e) {
       Observability.instance.log(
         'eq-terapkan-gagal',
-        'sesi $sessionId — Equalizer menolak dibuat/diterapkan pada sesi pemain.',
+        'sesi $sessionId — penerapan kurva efektif gagal: $e',
+      );
+    }
+  }
+
+  /// Kait AutoEQ pada titik komit trek (titik-titik yang sama dengan
+  /// `_silenceOnTrackStarted`, RANCANG-C3 §6/§7):
+  /// - terapkan kurva efektif trek ini — jalur langsung/gapless ke
+  ///   KEDUA sesi; pramuat crossfade ([idleOnly]) HANYA ke sesi
+  ///   pemain diam, sesi aktif tidak disentuh;
+  /// - bila auto menyala, kurva belum ada/basi, dan sumber berkas
+  ///   ada → picu `ensureAutoEq` di latar dengan frekuensi dari
+  ///   `eqInfo` sesi hidup mana pun (tak ada sesi/info → putaran
+  ///   ini dilewati).
+  /// Gagal-aman total: pengecualian tertangkap & tercatat.
+  Future<void> _autoEqOnTrackStarted(Track t, {bool idleOnly = false}) async {
+    try {
+      if (idleOnly) {
+        final idleId = _idlePlayer.androidAudioSessionId;
+        if (idleId != null) {
+          await _applyEffectiveEqToSession(idleId, track: t);
+        }
+      } else {
+        for (final id in audioSessionIds) {
+          if (id != null) await _applyEffectiveEqToSession(id, track: t);
+        }
+      }
+      if (!autoEqEnabled || idleOnly) return;
+      final source = silenceSourceFor(t);
+      if (source == null) return;
+      if (await silenceAnalyzer.validAutoEq(t, source) != null) return;
+      EqInfo? info;
+      for (final id in audioSessionIds) {
+        if (id == null) continue;
+        info = await _fx.eqInfo(id);
+        if (info != null) break;
+      }
+      if (info == null) return;
+      unawaited(_autoEqEnsureAndApply(t, source, info.centerFreqHz));
+    } catch (e) {
+      Observability.instance.log(
+        'autoeq-analisis-gagal',
+        '"${t.title}": kait AutoEQ gagal — $e',
+      );
+    }
+  }
+
+  /// Kelanjutan latar [_autoEqOnTrackStarted]: sesudah kurva selesai
+  /// dihitung untuk trek yang MASIH berbunyi dan auto menyala,
+  /// terapkan ke sesi yang sedang berbunyi (crossfade: sesi aktif
+  /// saja; selain itu kedua sesi) + log `autoeq-diterapkan`
+  /// (preseden Paket C C4, RANCANG-C3 §6).
+  Future<void> _autoEqEnsureAndApply(
+    Track t,
+    String source,
+    List<int> freqsHz,
+  ) async {
+    try {
+      final ok = await silenceAnalyzer.ensureAutoEq(t, source, freqsHz);
+      if (!ok || !autoEqEnabled) return;
+      if (engine.current?.key != t.key) return;
+      if (_xfMode) {
+        final id = _activePlayer.androidAudioSessionId;
+        if (id != null) await _applyEffectiveEqToSession(id, track: t);
+      } else {
+        for (final id in audioSessionIds) {
+          if (id != null) await _applyEffectiveEqToSession(id, track: t);
+        }
+      }
+      Observability.instance.log(
+        'autoeq-diterapkan',
+        '"${t.title}": kurva AutoEQ diterapkan di tengah putaran',
+      );
+    } catch (e) {
+      Observability.instance.log(
+        'autoeq-analisis-gagal',
+        '"${t.title}": penerapan kurva tengah-putaran gagal — $e',
       );
     }
   }
@@ -841,16 +1807,135 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     if (e != null) playbackState.add(_transformState(e, _activePlayer));
   }
 
-  /// Bitrate aliran trek berjalan yang terakhir teresolusi (untuk label
-  /// jujur D-18 di Player); null bila belum diketahui (file lokal dsb.).
-  final Map<TrackKey, int> _resolvedBitrates = {};
+  /// Buku format PEMENANG (Ronde 8097, menggantikan peta "resolusi
+  /// terakhir" 8096): isinya hanya ditulis pada titik komit — laporan
+  /// anak milik percobaan tangga yang MENANG, anak yang terpasang
+  /// langsung ke sumber hidup, dan format sajian nyata anak proxy.
+  /// Resolusi semata (termasuk milik percobaan yang gugur) tidak
+  /// pernah menyentuhnya; lihat builds/bukti-ronde-8097/BEDAH.md.
+  final FormatWinBook _formatBook = FormatWinBook();
+
+  /// Ronde 8100: indeks sumber terakhir yang ditangani
+  /// _onIndexChanged — dasar mendeteksi transisi MAJU (instans
+  /// baru mulai berbunyi) untuk promosi catatan tertunda buku
+  /// format. Direset ke -1 setiap bangun sumber penuh terkomit.
+  int _lastBookSourceIndex = -1;
 
   /// Asal resolusi terakhir per trek (Tahap 3): true = jalur DIRECT-1 —
   /// dasar keputusan memanggil [directRejectedHook] pada galat putar.
   final Map<TrackKey, bool> _resolvedDirect = {};
-  int? get currentBitrate {
+
+  /// Label penanda kualitas aktual trek berjalan (Ronde 8096,
+  /// pengikatan diperbaiki 8097): `<Codec> · <kbps> kbps` dari format
+  /// anak yang benar-benar menang/berbunyi; null bila formatnya
+  /// belum ditentukan (penanda disembunyikan).
+  String? get currentFormatLabel {
     final cur = engine.current;
-    return cur == null ? null : _resolvedBitrates[cur.key];
+    if (cur == null) return null;
+    return currentFormatLabelFor(cur.key);
+  }
+
+  /// Label penanda untuk kunci tertentu — dipakai getter berjalan
+  /// dan catatan diagnosis format-tercatat.
+  String? currentFormatLabelFor(TrackKey key) => formatLabelForPlayback(
+        downloaded: downloadedPaths.containsKey(key),
+        downloadFormat: downloadedFormats[key],
+        streamInfo: _formatBook[key],
+      );
+
+  /// Komit laporan format milik SATU percobaan tangga yang MENANG
+  /// (Ronde 8097): [records] dikumpulkan pemanggil dari
+  /// `LoadLadder.childFor(onChildFormat:)` selama percobaan itu
+  /// berjalan dan hanya diteruskan ke sini sesudah `LoadLadder.run`
+  /// kembali dengan sukses — percobaan yang gugur tidak menyentuh
+  /// label sama sekali. Nilai null pada sebuah kunci = anak
+  /// terpasangnya proxy/berkas/lokal: catatan lama kunci itu
+  /// dibuang (label bersembunyi sampai kebenaran baru terkomit).
+  /// Ronde 8099: [servingEpochAtStart] = potret epoch sajian buku
+  /// saat percobaan mulai — sajian yang tiba SELAMA percobaan
+  /// (anak proxy menyajikan di tengah setAudioSource) tidak ikut
+  /// terhapus oleh catatan null percobaan itu sendiri.
+  /// Ronde 8100: [replacesSoundingChild] meneruskan sifat
+  /// pembangunan pemilik catatan ke buku — pembangunan yang
+  /// TIDAK mengganti anak yang sedang berbunyi (sisipan anak /
+  /// preload crossfade) tidak boleh menghapus/menimpa catatan
+  /// kunci yang sedang berbunyi dengan catatan instans lain
+  /// berkunci sama; buku menyimpannya tertunda (lihat
+  /// FormatWinBook.commitAttempt & _promotePendingFor).
+  /// Log format-tercatat terbit di sini, hanya saat label sebuah
+  /// kunci berubah — mencatat format yang MENANG.
+  void _commitAttemptFormats(
+      Map<TrackKey, StreamInfo?> records, String source,
+      {int? servingEpochAtStart, bool replacesSoundingChild = true}) {
+    if (records.isEmpty) return;
+    final before = <TrackKey, String?>{
+      for (final k in records.keys) k: currentFormatLabelFor(k),
+    };
+    _formatBook.commitAttempt(records,
+        servingEpochAtStart: servingEpochAtStart,
+        replacesSoundingChild: replacesSoundingChild,
+        soundingKey: replacesSoundingChild ? null : engine.current?.key,
+        source: source);
+    for (final key in records.keys) {
+      // Ronde 8103 (C2): gain katalog ikut berkomit di titik menang
+      // yang sama — dibaca dari keadaan buku sesudah komit ini.
+      _syncCatalogGainFromBook(key);
+      final now = currentFormatLabelFor(key);
+      if (now == before[key]) continue;
+      _formatChanges.add(key);
+      final info = _formatBook[key];
+      Observability.instance.log(
+        'format-tercatat',
+        '$source $key itag=${info?.itag} codec=${info?.codec} '
+            'bitrate=${info?.bitrate} label=$now',
+      );
+    }
+  }
+
+  /// Komit format yang benar-benar DISAJIKAN anak proxy untuk
+  /// treknya (Ronde 8097, dari ResolvingAudioSource.onServingFormat
+  /// lewat LoadLadder.onProxyServing): kebenaran saji — info utama
+  /// saat byte utama mengalir, info cadangan sesudah fallback —
+  /// yang menimpa catatan bangun apa pun untuk kunci itu.
+  void _commitServingFormat(Track t, StreamInfo info) {
+    final before = currentFormatLabelFor(t.key);
+    _formatBook.commitServing(t.key, info);
+    // Ronde 8103 (C2): sajian proxy adalah kebenaran yang berbunyi —
+    // gain katalog ikut tersinkron dari catatan sajian ini.
+    _syncCatalogGainFromBook(t.key);
+    final now = currentFormatLabelFor(t.key);
+    if (now == before) return;
+    _formatChanges.add(t.key);
+    Observability.instance.log(
+      'format-tercatat',
+      'proxy-saji ${t.key} itag=${info.itag} codec=${info.codec} '
+          'bitrate=${info.bitrate} label=$now',
+    );
+  }
+
+  /// Ronde 8100: promosikan catatan tertunda untuk [key] — dipakai
+  /// corong pergantian instans (transisi indeks maju gapless &
+  /// selesai ramp crossfade) tepat saat instans berikutnya
+  /// berkunci itu mulai berbunyi. Log format-tercatat terbit
+  /// dengan sumber ASAL catatan yang dipromosikan (pembangunan
+  /// yang menghasilkannya), hanya saat label berubah — pola yang
+  /// sama dengan dua pintu komit lain.
+  void _promotePendingFor(TrackKey key) {
+    final before = currentFormatLabelFor(key);
+    final origin = _formatBook.promotePending(key);
+    if (origin == null) return;
+    // Ronde 8103 (C2): catatan yang dipromosikan adalah milik
+    // instans yang kini berbunyi — gainnya ikut menjadi yang sah.
+    _syncCatalogGainFromBook(key);
+    final now = currentFormatLabelFor(key);
+    if (now == before) return;
+    _formatChanges.add(key);
+    final info = _formatBook[key];
+    Observability.instance.log(
+      'format-tercatat',
+      '$origin $key itag=${info?.itag} codec=${info?.codec} '
+          'bitrate=${info?.bitrate} label=$now',
+    );
   }
 
   /// B-01: cap waktu niat putar pengguna (ketuk) untuk sampel ketuk→bunyi.
@@ -891,6 +1976,10 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   /// Kunci → path berkas unduhan (diisi DownloadService lewat bootstrap).
   Map<TrackKey, String> downloadedPaths = {};
 
+  /// Kunci → format aktual berkas unduhan (Ronde 8096; diisi
+  /// DownloadService lewat bootstrap, sejajar [downloadedPaths]).
+  Map<TrackKey, ({String? codec, int? bitrate})> downloadedFormats = {};
+
   /// Mode offline: hanya unduhan & file lokal yang boleh diputar/diantrekan.
   bool offlineMode = false;
 
@@ -918,6 +2007,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     await db.setPref('offline.enabled', on);
     if (on) {
       final removed = engine.retainOffline(_offlinePlayableKeys);
+      _tailMutVersion++;
       await _syncTailAfterMutation('saring offline');
       _emitQueue();
       if (removed > 0) {
@@ -1004,6 +2094,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       } else if (engine.shuffle == ShuffleMode.pure) {
         engine.honestOrderAutoplayTail(tailFrom);
       }
+      _tailMutVersion++;
       await _extendSourceToQueue();
       if (!_xfMode &&
           _activePlayer.processingState == ProcessingState.completed &&
@@ -1025,6 +2116,15 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     if (on) unawaited(refreshNetworkKind());
   }
 
+  /// Ronde 8098 (butir 4 bedah adaptif): instans URL yang sudah
+  /// ditempatkan SATU percobaan refresh proaktif oleh penjadwal
+  /// (kunci trek → URL). Badai lama: selama sisa hidup <30 mnt,
+  /// detak pengawas menembak tiap ±20 dtk dan "penyegarannya"
+  /// menulis ulang URL yang sama dari cache memori tanpa
+  /// memperpanjang hidupnya. Kini instans yang sama tidak ditembak
+  /// dua kali (lihat shouldAttemptProactiveRefresh).
+  final Map<String, String> _proactiveRefreshAttempted = {};
+
   /// D-08 (PRD 5.4): refresh URL proaktif — untuk hingga 2 trek terdepan
   /// sesudah trek berjalan, bila URL tercache-nya tersisa <30 menit,
   /// segarkan di latar (buang entri + resolusi ulang ke cache) agar
@@ -1036,10 +2136,29 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       if (t.providerId == 'local' || downloadedPaths.containsKey(t.key))
         continue;
       try {
+        final cached = await db.cachedStream(t.key);
         final remaining = await db.streamCacheRemaining(t.key);
-        if (!shouldProactivelyRefresh(remaining)) continue;
+        // Ronde 8098: gerbang instans — lewati diam-diam bila instans
+        // URL ini sudah pernah dicoba segarkan (menembak ulang tidak
+        // memperpanjang hidupnya; cache memori melayani URL yang sama).
+        if (!shouldAttemptProactiveRefresh(
+          remaining: remaining,
+          currentUrl: cached?.url,
+          attemptedUrl: _proactiveRefreshAttempted[t.key.toString()],
+        )) {
+          continue;
+        }
         await db.clearStreamCacheFor(t.key);
-        await provider.resolveStream(t, effectiveQuality);
+        final info = await provider.resolveStream(t, effectiveQuality);
+        _proactiveRefreshAttempted[t.key.toString()] = info.url;
+        if (cached != null && info.url == cached.url) {
+          // Penyegaran semu (bedah adaptif): URL hasil resolusi ulang
+          // IDENTIK dengan yang dibuang — tidak ada hidup yang
+          // diperpanjang, jadi tidak dicatat sebagai penyegaran.
+          // Instansnya sudah tertandai di atas; detak berikutnya
+          // melewatinya sampai URL-nya sungguh berganti.
+          continue;
+        }
         Observability.instance.log(
           'refresh-proaktif',
           '"${t.title}": URL disegarkan di latar (sisa ${remaining?.inMinutes} mnt)',
@@ -1059,28 +2178,36 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   /// (konteks + antrean + riwayat + posisi), lalu putar. Pasangan simpan
   /// ada di app.dart (kait SleepService.onFire).
   Future<void> restoreSleepSession(Map<String, Object?> snap) async {
+    final entryGen = _playGen;
     final keys = collectSnapshotKeys(snap);
     if (keys.isEmpty) return;
     final tracks = await db.tracksByKeys(keys.toList());
     final byKey = {for (final t in tracks) t.key: t};
+    final liked = await db.likedKeys();
+    final counts = await db.playCounts();
+    final autoplayPref = await db.pref<bool>('playback.autoplay');
+    if (entryGen != _playGen) return;
     final prev = engine.current;
     if (prev != null) _closeTrackEvent(prev, completed: false);
     // Ronde 8067: sinyal selera dimuat sebelum restore — alasan yang
     // sama seperti _restoreSession (restore warisan mode cerdas
     // menerapkan urutan di dalam engine.restore).
     engine.setSmartSignals(
-      likedKeys: await db.likedKeys(),
-      playCounts: await db.playCounts(),
+      likedKeys: liked,
+      playCounts: counts,
     );
     engine.restore(snap, byKey);
+    _lastCommittedSourceKey = null;
+    _lastCommittedTrack = null;
     // D-07 berlaku juga di sini: pref global menimpa snapshot.
-    final autoplayPref = await db.pref<bool>('playback.autoplay');
     if (autoplayPref != null) {
       engine.autoplayEnabled = autoplayPref;
       if (!autoplayPref) engine.clearAutoplay();
     }
     // D-07 untuk mode acak (Ronde 8075): pref menimpa mode snapshot.
     await _reconcileShufflePrefsAfterRestore();
+    _tailMutVersion++;
+    if (entryGen != _playGen) return;
     // Butir D: terbitkan mode acak hasil pulih sekarang juga (pemutaran
     // yang menyusul memang menerbitkan lewat peristiwa pemain, tetapi
     // Player bisa dibuka sebelum peristiwa pertama tiba).
@@ -1090,21 +2217,46 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       _pendingRestoreSeek = Duration(milliseconds: savedPosMs);
       _lastPosition = _pendingRestoreSeek!;
     }
-    if (engine.current == null) return;
-    mediaItem.add(_toMediaItem(engine.current!));
+    final cur = engine.current;
+    if (cur == null) return;
+    _notePlayIntent();
+    mediaItem.add(_toMediaItem(cur));
     _emitQueue();
     final gen = ++_playGen;
     if (_xfMode) {
-      await _xfPlayCurrent(engine.current!, gen: gen);
+      var xfOk = false;
+      try {
+        await _xfPlayCurrent(cur, gen: gen);
+        xfOk = true;
+      } catch (e, st) {
+        _handleXfCommandFailure(
+          e,
+          st,
+          what: '"${cur.title}"',
+          attempted: cur,
+          gen: gen,
+        );
+      }
+      if (gen != _playGen || !xfOk) return;
+      if (_trackStartedKey != cur.key &&
+          _lastCommittedSourceKey == cur.key.toString()) {
+        _stampTrackStarted(cur.key);
+      }
     } else {
-      await _buildOrNotify(
+      final built = await _buildOrNotify(
         fromFullIndex: 0,
         autoplay: true,
-        what: '"${engine.current!.title}"',
+        what: '"${cur.title}"',
         gen: gen,
         firstOnly: true,
+        userCommand: true,
       );
       if (gen != _playGen) return;
+      if (!built) {
+        _reconcileFailedPlayCommand(attempted: cur);
+        return;
+      }
+      _stampTrackStarted(cur.key);
       final seek = _pendingRestoreSeek;
       if (seek != null && seek > Duration.zero) {
         try {
@@ -1114,7 +2266,6 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       _pendingRestoreSeek = null;
       unawaited(_extendSourceToQueue(gen: gen));
     }
-    _trackStartedAt = DateTime.now();
     _emitQueue();
     unawaited(_maybeRefill());
   }
@@ -1186,55 +2337,71 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   /// dipancarkan (syncShuffleState + _emitQueue) SEBELUM bedah ekor
   /// sumber diawait, dan kegagalan bedah dicatat sebagai insiden —
   /// tidak pernah menyamar sebagai sakelar mati.
-  Future<void> setShuffle(bool on) async {
-    if (on) {
-      final smart = await db.pref<bool>('playback.smartShuffle') ?? false;
-      if (smart) {
-        engine.setSmartSignals(
-          likedKeys: await db.likedKeys(),
-          playCounts: await db.playCounts(),
-        );
-        engine.shuffle = ShuffleMode.smart;
-        engine.applySmartShuffle();
+  Future<void> setShuffle(bool on) {
+    return _serial(() async {
+      if (on) {
+        final smart = await db.pref<bool>('playback.smartShuffle') ?? false;
+        if (smart) {
+          final liked = await db.likedKeys();
+          final counts = await db.playCounts();
+          engine.setSmartSignals(likedKeys: liked, playCounts: counts);
+          engine.shuffle = ShuffleMode.smart;
+          engine.applySmartShuffle();
+        } else {
+          engine.shuffle = ShuffleMode.pure;
+          engine.applyHonestShuffle();
+        }
       } else {
-        engine.shuffle = ShuffleMode.pure;
-        engine.applyHonestShuffle();
+        engine.shuffle = ShuffleMode.off;
+        engine.restoreSmartShuffleOrder();
       }
-    } else {
-      engine.shuffle = ShuffleMode.off;
-      engine.restoreSmartShuffleOrder();
-    }
-    await db.setPref('playback.shuffle', on);
-    if (!on) await db.setPref('playback.smartShuffle', false);
-    syncShuffleState();
-    _emitQueue();
-    try {
-      await _syncTailAfterMutation(on ? 'acak menyala' : 'acak mati');
-    } catch (e) {
-      Observability.instance.log('acak-sinkron-gagal', '$e');
-    }
+      _tailMutVersion++;
+      if (_xfMode &&
+          _xfPreloaded != null &&
+          !_xfRamping &&
+          _xfHead?.key != _xfPreloaded!.key) {
+        _xfCancelPreload();
+      }
+      await db.setPref('playback.shuffle', on);
+      if (!on) await db.setPref('playback.smartShuffle', false);
+      syncShuffleState();
+      _emitQueue();
+      try {
+        await _syncTailAfterMutation(on ? 'acak menyala' : 'acak mati');
+      } catch (e) {
+        Observability.instance.log('acak-sinkron-gagal', '$e');
+      }
+    });
   }
 
   /// Acak-ulang sekali ketuk dari panel (Ronde 8075): sisa antrean
   /// diurutkan ulang menurut lapisan aktif tanpa mengganti lagu
   /// berjalan; potret urutan alami tidak dibuang, jadi OFF sesudahnya
   /// tetap memulihkan urutan asli sesi.
-  Future<void> reshuffleQueue() async {
-    if (engine.shuffle == ShuffleMode.off) return;
-    if (engine.shuffle == ShuffleMode.smart) {
-      engine.setSmartSignals(
-        likedKeys: await db.likedKeys(),
-        playCounts: await db.playCounts(),
-      );
-    }
-    engine.reshuffleUpcoming();
-    syncShuffleState();
-    _emitQueue();
-    try {
-      await _syncTailAfterMutation('acak ulang panel');
-    } catch (e) {
-      Observability.instance.log('acak-sinkron-gagal', '$e');
-    }
+  Future<void> reshuffleQueue() {
+    return _serial(() async {
+      if (engine.shuffle == ShuffleMode.off) return;
+      if (engine.shuffle == ShuffleMode.smart) {
+        final liked = await db.likedKeys();
+        final counts = await db.playCounts();
+        engine.setSmartSignals(likedKeys: liked, playCounts: counts);
+      }
+      engine.reshuffleUpcoming();
+      _tailMutVersion++;
+      if (_xfMode &&
+          _xfPreloaded != null &&
+          !_xfRamping &&
+          _xfHead?.key != _xfPreloaded!.key) {
+        _xfCancelPreload();
+      }
+      syncShuffleState();
+      _emitQueue();
+      try {
+        await _syncTailAfterMutation('acak ulang panel');
+      } catch (e) {
+        Observability.instance.log('acak-sinkron-gagal', '$e');
+      }
+    });
   }
 
   /// Smart Shuffle (F2) — sejak Ronde 8075: sakelar ACAK CERDAS di
@@ -1267,38 +2434,46 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   /// ekor sumber yang lambat diawait — saklar panel menggambar ulang
   /// dari queueStream, jadi ketukan terasa seketika; bedah ekor
   /// menyusul dan menyatu ke urutan mesin yang sama.
-  Future<void> setSmartShuffle(bool on) async {
-    if (on) {
-      engine.setSmartSignals(
-        likedKeys: await db.likedKeys(),
-        playCounts: await db.playCounts(),
-      );
-      engine.shuffle = ShuffleMode.smart;
-      engine.applySmartShuffle();
-    } else {
-      engine.restoreSmartShuffleOrder();
-      if (engine.shuffle != ShuffleMode.off) {
-        engine.shuffle = ShuffleMode.pure;
-        engine.applyHonestShuffle();
+  Future<void> setSmartShuffle(bool on) {
+    return _serial(() async {
+      if (on) {
+        final liked = await db.likedKeys();
+        final counts = await db.playCounts();
+        engine.setSmartSignals(likedKeys: liked, playCounts: counts);
+        engine.shuffle = ShuffleMode.smart;
+        engine.applySmartShuffle();
+      } else {
+        engine.restoreSmartShuffleOrder();
+        if (engine.shuffle != ShuffleMode.off) {
+          engine.shuffle = ShuffleMode.pure;
+          engine.applyHonestShuffle();
+        }
       }
-    }
-    await db.setPref('playback.smartShuffle', on);
-    if (on) await db.setPref('playback.shuffle', true);
-    syncShuffleState();
-    _emitQueue();
-    try {
-      await _syncTailAfterMutation(
-        on ? 'acak cerdas menyala' : 'acak cerdas turun ke jujur',
-      );
-    } catch (e) {
-      // Keadaan + UI sudah terbit di atas — kegagalan bedah sumber
-      // TIDAK boleh lagi menyamar sebagai sakelar mati (vonis HP
-      // 20 Nov: lembar Antrean membeku total karena semua penerbitan
-      // menunggu bedah ini). Catat sebagai insiden agar terbaca di
-      // Diagnostik perangkat; sumber menyusul sembuh lewat mutasi
-      // antrean berikutnya / bangun ulang ekor.
-      Observability.instance.log('acak-sinkron-gagal', '$e');
-    }
+      _tailMutVersion++;
+      if (_xfMode &&
+          _xfPreloaded != null &&
+          !_xfRamping &&
+          _xfHead?.key != _xfPreloaded!.key) {
+        _xfCancelPreload();
+      }
+      await db.setPref('playback.smartShuffle', on);
+      if (on) await db.setPref('playback.shuffle', true);
+      syncShuffleState();
+      _emitQueue();
+      try {
+        await _syncTailAfterMutation(
+          on ? 'acak cerdas menyala' : 'acak cerdas turun ke jujur',
+        );
+      } catch (e) {
+        // Keadaan + UI sudah terbit di atas — kegagalan bedah sumber
+        // TIDAK boleh lagi menyamar sebagai sakelar mati (vonis HP
+        // 20 Nov: lembar Antrean membeku total karena semua penerbitan
+        // menunggu bedah ini). Catat sebagai insiden agar terbaca di
+        // Diagnostik perangkat; sumber menyusul sembuh lewat mutasi
+        // antrean berikutnya / bangun ulang ekor.
+        Observability.instance.log('acak-sinkron-gagal', '$e');
+      }
+    });
   }
 
   ConcatenatingAudioSource? _source;
@@ -1316,6 +2491,19 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   /// [_notePlayIntent].
   PauseCause _lastPauseCause = PauseCause.none;
 
+  /// Ronde Bedah Sesi: niat putar eksplisit yang
+  /// masih hidup — true di [_notePlayIntent], false di SETIAP
+  /// penetapan [_lastPauseCause] (jeda pengguna/sistem/berhenti-
+  /// otomatis). Pengawas beku-jeda hanya boleh menembak bila niat
+  /// ini aktif DAN sebab jeda masih none.
+  ///
+  /// Ronde Pintu (8117): satu pengecualian penyalaan kembali —
+  /// [_resetFailuresOnCommittedKey] menyalakan niat lagi (tanpa
+  /// stempel baru) bila komit sumber trek berjalan membantah
+  /// berhenti-otomatis; sebab user/system tidak pernah dibantah
+  /// oleh komit. Log buktinya: 'niat-dipulihkan-komit'.
+  bool _playIntentActive = false;
+
   /// Sebab jeda terakhir (untuk diagnosis/tes; penulisnya hanya
   /// pintu-pintu jeda & putar di handler ini).
   PauseCause get lastPauseCause => _lastPauseCause;
@@ -1324,12 +2512,16 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   /// (setAudioSource berhasil) — titik reset terpusat penghitung
   /// gagal beruntun ada di [_resetFailuresOnCommittedKey].
   String? _lastCommittedSourceKey;
+  Track? _lastCommittedTrack;
+  final Map<AudioPlayer, ({String trackKey, int gen})> _playerOwners = {};
 
   /// Ronde 8092 D2 (R8b): perintah putar eksplisit = episode baru —
   /// niat putar dicatat (sebab-jeda dibersihkan) dan penghitung
   /// gagal beruntun episode lama TIDAK diwariskan.
   void _notePlayIntent() {
     _lastPauseCause = PauseCause.none;
+    _playIntentActive = true;
+    _lastIntentStampAt = DateTime.now();
     _consecutiveFailures = 0;
   }
 
@@ -1339,10 +2531,33 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   /// pemulihan untuk trek yang SAMA (bangun ulang berjangkar kunci
   /// yang sama) tidak me-reset: itulah yang dihitung penghitung ini.
   void _resetFailuresOnCommittedKey(String key) {
+    // Ronde Bedah Sesi: komit sumber selama pemulihan
+    // berjalan = bukti pemulihan untuk kunci ini berhasil.
+    if (_recovering) _recoverySuccessKey = key;
     if (_lastCommittedSourceKey != key) {
       _consecutiveFailures = 0;
     }
     _lastCommittedSourceKey = key;
+    if (engine.current?.key.toString() == key) {
+      _lastCommittedTrack = engine.current;
+    }
+    // Ronde Pintu (8117): berhenti-otomatis menutup EPISODE gagal,
+    // bukan sesi — bila mesin sendiri mengembalikan trek berjalan
+    // ke sumber terkomit sesudahnya, premis pembersihan niatnya
+    // terbantah oleh komit ini, jadi niat dipulihkan di titik
+    // bantahannya. Ronde B-19: stempel niat ikut disegarkan di sini
+    // agar cap lama pra-berhenti-otomatis tidak memicu potong pintu.
+    if (_lastPauseCause == PauseCause.autoStop &&
+        key == engine.current?.key.toString()) {
+      _lastPauseCause = PauseCause.none;
+      _playIntentActive = true;
+      _lastIntentStampAt = DateTime.now();
+      Observability.instance.log(
+        'niat-dipulihkan-komit',
+        'kunci=$key — sesi berkomit lagi sesudah berhenti-otomatis; '
+            'niat putar dan stempel niat dipulihkan',
+      );
+    }
   }
   final Map<String, int> _urlAttempts = {};
   final Map<String, int> _ladderAdvances = {};
@@ -1354,6 +2569,19 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   bool _recovering = false;
   bool _recoveryPending = false;
 
+  /// Ronde Bedah Sesi: kunci trek penghasil galat
+  /// tertunda D1 + kunci yang pemulihannya BERKOMIT sukses selama
+  /// pemulihan berjalan (dicatat di titik komit sumber tunggal
+  /// [_resetFailuresOnCommittedKey]). Galat tertunda GUGUR bila
+  /// kunci berjalan sudah berbeda atau komit sukses untuk kunci
+  /// penghasilnya sudah terjadi — satu galat fisik tidak boleh
+  /// terhitung dua kali.
+  String? _recoveryPendingKey;
+  int? _recoveryPendingGen;
+  bool _recoveryPendingDoorCut = false;
+  bool _recoveryPendingUserCommand = false;
+  String? _recoverySuccessKey;
+
   /// Ronde 8092 D1 (R2): kunci trek yang bangun-ulang berjangkarnya
   /// sudah gugur total di tangga (anak ketat indeks 0 gugur) pada
   /// episode galat ini — jangkar beracun: bangun berikutnya untuk
@@ -1362,7 +2590,21 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   /// _onIndexChanged) atau bangunnya berhasil.
   final Set<String> _anchorBuildFailedKeys = {};
 
-  /// Tangga strategi muat (v4.2): URI adaptif+header → URI muxed+header → proxy.
+  /// Ronde 8105 (B-P3): keadaan pemanas resolusi gapless — kepala
+  /// berikut dipanaskan (resolusi eager) saat sisa trek berjalan
+  /// ≤20 dtk, agar batas tidak membayar resolusi di titik putar.
+  /// Satu pemanas pada satu waktu; kegagalan dicoba lagi terjadwal
+  /// (maks 3/kepala, jeda ≥4 dtk; lihat [gaplessPrewarmDue]).
+  /// Sukses yang segar (<30 dtk) tidak dipanaskan ulang.
+  TrackKey? _gaplessPrewarmInFlightKey;
+  TrackKey? _gaplessPrewarmFailedKey;
+  TrackKey? _gaplessPrewarmLastSuccessKey;
+  DateTime? _gaplessPrewarmLastAttemptAt;
+  DateTime? _gaplessPrewarmLastSuccessAt;
+  int _gaplessPrewarmRetryCount = 0;
+
+  /// Tangga strategi muat: proxy adaptif → URI adaptif+header → URI muxed+header
+  /// (Ronde 8099 — promosi proxy; sebelumnya v4.2: URI adaptif → URI muxed → proxy).
   /// Pemenang lengket per sesi; kegagalan setAudioSource/per-trek menaikkan tangga.
   late final LoadLadder _ladder = LoadLadder(
     resolveAdaptive: (t, {stillWanted}) async {
@@ -1371,18 +2613,35 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         effectiveQuality,
         stillWanted: stillWanted,
       );
-      if (info.bitrate != null) _resolvedBitrates[t.key] = info.bitrate!;
       _resolvedDirect[t.key] = info.viaDirectPath;
+      // Ronde 8097: callback resolusi TIDAK lagi mencatat label
+      // penanda — resolusi bukan pemutaran (bedah 8097: catatan
+      // resolusi milik percobaan tangga yang gugur ikut hidup dan
+      // label benar hanya karena urutan tulis). Identitas format
+      // anak dicatat lewat LoadLadder.childFor(onChildFormat:) dan
+      // hanya dikomit untuk percobaan yang menang (lihat
+      // _commitAttemptFormats) atau saat anak proxy menyajikan
+      // formatnya (lihat _commitServingFormat).
       return info;
     },
-    resolveMuxed: (t) => provider.resolveMuxedFallback(t),
+    // Ronde 8097: resolusi murni juga di sini — titik ini melayani
+    // anak muxed-uri tangga DAN resolusi cadangan malas anak proxy;
+    // keduanya melaporkan format anak lewat jalur komit masing-
+    // masing (onChildFormat untuk anak URI, onServingFormat untuk
+    // sajian proxy), bukan dari callback resolusi ini.
+    resolveMuxed: (t) async {
+      return provider.resolveMuxedFallback(t);
+    },
+    // Ronde 8097: sajian nyata anak proxy (utama atau cadangannya)
+    // dikomit sebagai kebenaran format trek itu.
+    onProxyServing: (t, info) => _commitServingFormat(t, info),
     tagFor: _toMediaItem,
     isLocal: (t) => t.providerId == 'local',
     // F2 Batch 2: trek terunduh diputar dari berkas lokalnya (juga saat offline).
     localFileFor: (t) => downloadedPaths[t.key],
     // Tahap 3: penolakan URL adaptif oleh edge dilaporkan ke resolver
     // (kabel dipasang bootstrap ke layanan DIRECT-1).
-    onAdaptiveRejected: (t) => directRejectedHook?.call(t),
+    onAdaptiveRejected: (t) => _noteDirectRejected(t),
     // Ronde 8093: peristiwa masa percobaan tangga dicatat ke log insiden
     // agar demosi & pemulihan sesi terlihat di Diagnosis (sebelumnya
     // demosi lewat kemenangan tangga tidak punya catatan khusus — hanya
@@ -1391,13 +2650,16 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       'tangga-demosi',
       'pemenang lengket turun ke anak ${to + 1} (${LoadLadder.rungLabel(to)}) — anak adaptif gugur saat muat; masa percobaan pulih akan mencoba lagi anak adaptif di dalam sesi ini',
     ),
+    // Ronde 8099: anak 1 yang dicoba lagi / dituju pulih kini anak
+    // proxy adaptif (rungAdaptiveProxy) — label diambil dari konstanta
+    // anak utama, bukan anak adaptif URI.
     onProbe: (demotedRung, afterWins) => Observability.instance.log(
       'tangga-uji-pulih',
-      'masa percobaan pulih: anak 1 (${LoadLadder.rungLabel(LoadLadder.rungAdaptiveUri)}) dicoba lagi sesudah $afterWins muatan menang di anak ${demotedRung + 1} (${LoadLadder.rungLabel(demotedRung)})',
+      'masa percobaan pulih: anak 1 (${LoadLadder.rungLabel(LoadLadder.rungAdaptiveProxy)}) dicoba lagi sesudah $afterWins muatan menang di anak ${demotedRung + 1} (${LoadLadder.rungLabel(demotedRung)})',
     ),
     onRecoveredToAdaptive: (from) => Observability.instance.log(
       'tangga-pulih',
-      'pemenang lengket kembali ke anak 1 (${LoadLadder.rungLabel(LoadLadder.rungAdaptiveUri)}) dari anak ${from + 1} (${LoadLadder.rungLabel(from)}) — jalur adaptif pulih di dalam sesi yang sama',
+      'pemenang lengket kembali ke anak 1 (${LoadLadder.rungLabel(LoadLadder.rungAdaptiveProxy)}) dari anak ${from + 1} (${LoadLadder.rungLabel(from)}) — jalur adaptif pulih di dalam sesi yang sama',
     ),
   );
 
@@ -1408,11 +2670,242 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   /// minter satu kali / mengecualikan trek dari laporan ini.
   void Function(Track track)? directRejectedHook;
 
+  /// Ronde Bedah Sesi: cap kegagalan jaringan
+  /// terbukti terakhir (penolakan DIRECT / anak tangga gugur).
+  DateTime? _lastNetworkRejectAt;
+
+  /// Ronde Fase Tangga: jam upaya aktif,
+  /// provenans cap senyap, cap waktu niat terakhir, dan sampel tik
+  /// sebelumnya untuk mendeteksi kemajuan posisi/buffer pemain.
+  final AttemptClock _attemptClock = AttemptClock();
+  String? _silentCapKey;
+  DateTime? _silentCapAt;
+  DateTime? _lastIntentStampAt;
+  int? _attemptTickLastPosMs;
+  int? _attemptTickLastBufMs;
+
+  /// Corong tunggal penyetel cap jaringan asli: membersihkan provenans
+  /// cap senyap agar cap asli yang menyusul tidak ikut digugurkan bunyi.
+  void _noteNetworkCap() {
+    _lastNetworkRejectAt = DateTime.now();
+    _silentCapKey = null;
+    _silentCapAt = null;
+  }
+
+  /// Pembungkus tunggal situs panggil [directRejectedHook]: catat
+  /// cap jaringan bila trek masih berjalan, lalu teruskan ke resolver.
+  void _noteDirectRejected(Track track) {
+    if (track.key == engine.current?.key) _noteNetworkCap();
+    directRejectedHook?.call(track);
+  }
+
+  /// Ronde Pemulihan: HANYA menyetel cap
+  /// kegagalan jaringan pada saat sinyal penolakan terbukti di resolver;
+  /// sengaja TIDAK memanggil [directRejectedHook] karena kail itu
+  /// bersemantik "URL ditolak tepi saat dimuat" sedangkan resolver sudah
+  /// mengetahui kegagalannya sendiri.
+  void noteNetworkRejection() {
+    _noteNetworkCap();
+  }
+
+  /// Ronde Fase Tangga (8116, T3): menerbitkan cap sesi senyap bila upaya
+  /// daring membisu melampaui ambang suspect tanpa satu pun penolakan
+  /// yang kembali — keheningan total >6 dtk menjadi bukti jalur buntu.
+  void _publishSilentCap() {
+    if (_recovering || !_attemptClock.isActive) return;
+    final cur = engine.current;
+    if (cur == null ||
+        cur.key.toString() != _attemptClock.key ||
+        isOfflinePlayable(cur)) {
+      return;
+    }
+    if (networkSuspect) return;
+    final now = DateTime.now();
+    final silence = _attemptClock.silence(now);
+    if (silence == null || silence <= LoadingWatchdog.suspectThreshold) {
+      return;
+    }
+    _lastNetworkRejectAt = DateTime.now();
+    _silentCapKey = _attemptClock.key;
+    _silentCapAt = _lastNetworkRejectAt;
+    Observability.instance.log(
+      'cap-umur-upaya',
+      '"${cur.title}" senyap ${silence.inSeconds} dtk — cap sesi diterbitkan',
+    );
+  }
+
+  /// Ronde Fase Tangga (8116, T3): bila upaya yang sempat menerbitkan cap
+  /// senyap akhirnya berbunyi, gugurkan cap senyap itu agar sisa jendela
+  /// 60 dtk tidak menghukum trek berikutnya; provenans selalu dibersihkan.
+  void _refuteSilentCapOnSound(Track cur, DateTime now) {
+    if (_silentCapAt != null &&
+        _lastNetworkRejectAt == _silentCapAt &&
+        _silentCapKey == _attemptClock.key) {
+      _lastNetworkRejectAt = null;
+      final ageSec = _attemptClock.age(now)?.inSeconds ?? 0;
+      Observability.instance.log(
+        'cap-senyap-gugur',
+        '"${cur.title}" berbunyi pada umur upaya $ageSec dtk — cap senyap digugurkan',
+      );
+    }
+    _silentCapKey = null;
+    _silentCapAt = null;
+  }
+
+  /// Ronde Fase Tangga (8116, T5): gerbang potong pintu tangga — hanya
+  /// memotong kelanjutan episode niat berjalan ketika vonis suspect segar
+  /// lahir sesudah niat dan trek kepala belum berbunyi.
+  bool _shouldCutLadderAtDoor(
+    Track subject, {
+    required bool honorDoor,
+    String via = '?',
+  }) {
+    // Observabilitas insiden permanen (diputuskan RANCANG-PINTU,
+    // 8117): keenam masukan pintu dinilai ke lokal (bacaan murni,
+    // semantik persis seperti rantai return awal sebelumnya);
+    // penolakan saat cap jaringan ADA dicatat satu baris
+    // `pintu-ditolak` berisi seluruh masukan agar masukan yang
+    // salah terlihat dari bukti.
+    final capAt = _lastNetworkRejectAt;
+    final intentAt = _lastIntentStampAt;
+    final suspect = networkSuspect;
+    final capAfterIntent =
+        capAt != null && intentAt != null && capAt.isAfter(intentAt);
+    final isCurrent = subject.key == engine.current?.key;
+    final sounding = _activePlayer.playing &&
+        _lastCommittedSourceKey == subject.key.toString();
+    final cut = honorDoor &&
+        _playIntentActive &&
+        suspect &&
+        capAfterIntent &&
+        isCurrent &&
+        !sounding;
+    if (!cut && capAt != null) {
+      final now = DateTime.now();
+      Observability.instance.log(
+        'pintu-ditolak',
+        'via=$via honor=$honorDoor niat=$_playIntentActive '
+            'suspect=$suspect capUmur=${now.difference(capAt).inSeconds}dtk '
+            'capSesudahNiat=$capAfterIntent '
+            'stempelNiat=${intentAt?.toIso8601String() ?? '-'} '
+            'cap=${capAt.toIso8601String()} '
+            'subjek=${subject.key} berjalan=${engine.current?.key} '
+            'subjekBerjalan=$isCurrent '
+            'pemainBunyi=${_activePlayer.playing} '
+            'pemainState=${_activePlayer.processingState} '
+            'terkomit=$_lastCommittedSourceKey '
+            'terkomitSubjek=${_lastCommittedSourceKey == subject.key.toString()} '
+            'umurUpaya=${_attemptClock.age(now)?.inSeconds ?? -1}dtk '
+            'senyapUpaya=${_attemptClock.silence(now)?.inSeconds ?? -1}dtk',
+      );
+    }
+    return cut;
+  }
+
+  /// Ronde Bedah Sesi: jaringan dicurigai bila cap
+  /// penolakan masih segar (≤60 dtk) dan trek berjalan tidak dapat
+  /// diputar luring (bukan lokal maupun terunduh).
+  bool get networkSuspect {
+    final cur = engine.current;
+    if (cur == null) return false;
+    return isNetworkSuspectAt(
+      lastRejectAt: _lastNetworkRejectAt,
+      offlinePlayable: isOfflinePlayable(cur),
+      now: DateTime.now(),
+    );
+  }
+
+  /// Ronde Niat-Putar: muat trek berjalan
+  /// sedang diperjuangkan mesin — niat putar hidup dan sumber trek
+  /// berjalan belum terkomit (tangga/build masih membakar), walau
+  /// pemain sendiri belum masuk loading/buffering. Dipakai umpan
+  /// loading-watchdog dan slot status player_sheet: keduanya harus
+  /// menganggap keadaan ini "sedang memuat", bukan diam.
+  bool get loadInFlight =>
+      _playIntentActive &&
+      engine.current != null &&
+      engine.current!.key.toString() != _lastCommittedSourceKey;
+
+  /// Ronde Pemulihan: sesi menghendaki trek
+  /// berbunyi, pemain diam, dan jaringan terbukti dicurigai — keadaan
+  /// perjuangan yang harus dibicarakan slot status walau sumber sudah
+  /// terkomit dan state terbitan idle.
+  bool get loadSuspectStalled =>
+      _playIntentActive &&
+      !_activePlayer.playing &&
+      engine.current != null &&
+      networkSuspect;
+
   /// Tahap 3: resolver DIRECT terbukti pulih sesudah penolakan —
   /// kembalikan pemenang lengket tangga ke anak adaptif.
   void resetLadderToAdaptive() => _ladder.resetSticky();
   DateTime _trackStartedAt = DateTime.now();
+  TrackKey? _trackStartedKey;
   Duration _lastPosition = Duration.zero;
+
+  void _stampTrackStarted(TrackKey key) {
+    _trackStartedAt = DateTime.now();
+    _trackStartedKey = key;
+  }
+
+  bool _isStaleBuildGen(int? gen, int entryToken) =>
+      (gen != null && gen != _playGen) || entryToken != _playGen;
+
+  bool _isStaleBuild(int? gen, int entryToken, Track? head) =>
+      _isStaleBuildGen(gen, entryToken) ||
+      (head != null && head.key != engine.current?.key);
+
+  bool _shouldDropAttributedError(_AttributedError? attr) {
+    if (attr == null) return false;
+    if (attr.isDoorCut && attr.userCommand) return true;
+    return isAttributedLoadSuperseded(
+      producingKey: attr.trackKey,
+      currentKey: engine.current?.key.toString(),
+      errorGen: attr.gen,
+      currentGen: _playGen,
+    );
+  }
+
+  void _emitPrepareFailureNotice(Object e, String what) {
+    if (e is RegionUnavailableException) {
+      notices.add(l10n.noticeRegionUnavailable);
+    } else {
+      notices.add(l10n.noticePrepareFail(what));
+    }
+  }
+
+  void _reconcileFailedPlayCommand({required Track attempted}) {
+    final activePlaying = _activePlayer.playing;
+    final sounding = _lastCommittedTrack;
+    if (activePlaying && sounding != null && sounding.key != attempted.key) {
+      mediaItem.add(_toMediaItem(sounding));
+    }
+    _playIntentActive = false;
+    final p = _activePlayer;
+    playbackState.add(_transformState(p.playbackEvent, p));
+  }
+
+  void _handleXfCommandFailure(
+    Object e,
+    StackTrace st, {
+    required String what,
+    required Track attempted,
+    required int? gen,
+  }) {
+    if (isInterruptionError(e) ||
+        e is _Superseded ||
+        e is DirectSuperseded ||
+        e is _SuspectDoorCut) {
+      return;
+    }
+    if (gen != null && gen != _playGen) return;
+    Observability.instance.log(
+      'crossfade-putar-gagal',
+      '$what: ${describeError(e, st)}',
+    );
+    _emitPrepareFailureNotice(e, what);
+    _reconcileFailedPlayCommand(attempted: attempted);
+  }
 
   /// Penanda D-06: sumber trek berjalan SUDAH dibangun pada proses ini —
   /// membedakan "sesi dipulihkan dari penyimpanan" (sumber memang belum ada)
@@ -1437,17 +2930,22 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   Timer? _advanceVerifyTimer;
   TrackKey? _verifyFromTrackKey;
   TrackKey? _verifyToTrackKey;
+  int? _verifyGen;
   Future<void> _chain = Future.value();
+  int _gaplessBuildsInFlight = 0;
+  int? _gaplessBuildGen;
+  bool _tailMutationPendingBuild = false;
+  int _tailMutVersion = 0;
+  bool _surgicalApplying = false;
 
-  /// Ronde 8063: penanda lompatan yang DIPERINTAH skipToNext (manual
-  /// atau lewati-galat) — kunci trek tujuan + cap waktunya.
-  /// _onIndexChanged menutup trek lama dengan completed:true untuk
-  /// SEMUA perpindahan indeks maju, karena selesai alami dan
-  /// seekToNext perintah terlihat sama baginya; tanpa penanda ini,
-  /// kait akhir alami ikut menembak pada skip manual dan timer tidur
-  /// mode akhir-lagu terbakar padahal lagu hanya dilompati.
-  TrackKey? _skipTargetKey;
-  DateTime? _skipTargetAt;
+  /// Ronde 8063 / B-05: penanda antrean target lompatan yang DIPERINTAH
+  /// skipToNext agar rentetan skip cepat tidak menimpa penanda lebih awal.
+  final SkipTargetMarks _skipTargets = SkipTargetMarks();
+
+  /// B-22: jangkar skip gapless (target sinkron rentetan Next) dan
+  /// penanda pengejar tunggal yang menyelaraskan pemain kepadanya.
+  final GaplessSkipAnchor _glAnchor = GaplessSkipAnchor();
+  bool _glChaseRunning = false;
 
   /// Token generasi perintah putar (cacat v4.4 — ketukan menumpuk): setiap
   /// perintah putar baru (playTracks/startRadio/jumpTo) menaikkan generasi.
@@ -1524,6 +3022,15 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       StreamController<QueueEngine>.broadcast();
   Stream<QueueEngine> get queueStream => queueChanges.stream;
 
+  /// Berdenyut setiap identitas format sebuah trek TERKOMIT/berubah
+  /// (Ronde 8096; titik komit diperbaiki 8097): penanda kualitas
+  /// Player membaca ulang [currentFormatLabel] pada denyut ini —
+  /// komit yang tiba sesudah trek mulai berbunyi (sajian anak
+  /// proxy, peralihan fallback-nya) tetap sampai.
+  final StreamController<TrackKey> _formatChanges =
+      StreamController<TrackKey>.broadcast();
+  Stream<TrackKey> get formatChanges => _formatChanges.stream;
+
   // Akses baca untuk UI (player tetap privat — L-01). Aliran digabung dari
   // kedua pemain: hanya pemain AKTIF yang diteruskan — saat crossfade
   // bertukar pemain, posisi/durasi/state mengikuti tanpa putus.
@@ -1551,6 +3058,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         );
       if (section == 'autoplay')
         engine.autoplay.insert(index.clamp(0, engine.autoplay.length), t);
+      _tailMutVersion++;
       await _syncTailAfterMutation('urungkan hapus antrean', growTailBy: 1);
       _emitQueue();
     });
@@ -1858,7 +3366,15 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
           }
         },
         onError: (Object e) {
-          if (p == _activePlayer) _onPlayerError(e);
+          if (p != _activePlayer) return;
+          final owner = _playerOwners[p];
+          _onPlayerError(
+            _AttributedError(
+              e,
+              trackKey: owner?.trackKey,
+              gen: owner?.gen,
+            ),
+          );
         },
       );
 
@@ -1877,6 +3393,10 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         if (_pendingRestoreSeek == null || p.audioSource != null) {
           _lastPosition = pos;
         }
+        final curTrack = engine.current;
+        if (curTrack != null) {
+          _maybeResetRetryBudgetOnSound(p, curTrack, pos.inMilliseconds);
+        }
         _positionMerged.add(pos);
         _maybePullDuration(pos);
         _maybeSleepSongEndFade(pos);
@@ -1890,18 +3410,27 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
 
       p.playerStateStream.listen((st) {
         if (p != _activePlayer) return;
-        // Instrumentasi regresi interupsi: garis waktu flip playing agar
-        // jeda-yang-dibatalkan-pemanggil-lain terlihat apa adanya.
-        if (st.playing != _lastPlayingLogged) {
-          _lastPlayingLogged = st.playing;
-          Observability.instance.log(
-            'status-pemain',
-            'playing=${st.playing} proses=${st.processingState.name}',
-          );
-        }
         _playerStateMerged.add(st);
       });
     }
+
+    // Ronde Bedah Sesi: pencatat 'status-pemain' kini
+    // mendengar stream playbackState TERBITAN handler sendiri —
+    // sumber yang sama dengan yang dikonsumsi media-session — bukan
+    // playerStateStream per-pemain yang tersaring pemain-aktif-saat-
+    // emisi (flip pemain masuk pra-flip terbuang permanen di pola
+    // lama). Satu garis keturunan: catat saat playing berubah, isi
+    // playing + proses + kunci trek berjalan.
+    playbackState.listen((st) {
+      if (st.playing != _lastPlayingLogged) {
+        _lastPlayingLogged = st.playing;
+        Observability.instance.log(
+          'status-pemain',
+          'playing=${st.playing} proses=${st.processingState.name} '
+              'kunci=${engine.current?.key.toString() ?? '-'}',
+        );
+      }
+    });
 
     // D-34: simpan berkala L-16 adalah 5 detik (Blueprint) — sebelumnya
     // 15 detik, sehingga posisi sesi bisa basi hingga 15 detik saat proses
@@ -1932,7 +3461,15 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
           'stall-watchdog',
           '"${cur?.title}" posisi macet >4 dtk pada ${p.position.inMilliseconds} ms — pemulihan L-10',
         );
-        unawaited(_onPlayerError(StateError('posisi macet (watchdog)')));
+        unawaited(
+          _onPlayerError(
+            _AttributedError(
+              StateError('posisi macet (watchdog)'),
+              trackKey: cur?.key.toString(),
+              gen: _playGen,
+            ),
+          ),
+        );
       }
       // Pengawas koherensi sesi (Ronde Bug Notifikasi): niat putar menyala
       // tetapi pemain tak bersumber / proses idle menetap = sesi zombi —
@@ -1945,6 +3482,19 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         processingIdle: p.processingState == ProcessingState.idle,
         positionMs: p.position.inMilliseconds,
         now: DateTime.now(),
+        // Ronde Bedah Sesi: jendela sah yang tidak
+        // boleh dihukum pengawas — pemulihan berjalan, crossfade
+        // sibuk, atau pemain satunya sedang berbunyi.
+        recoveryInProgress: _recovering || _recoveryPending,
+        xfBusy: _xfRamping || _xfInstallBusy,
+        otherPlayerSounding: _idlePlayer.playing,
+        // Ronde Bedah Sesi: niat putar aktif tanpa
+        // sebab jeda tercatat.
+        playIntentActive: _playIntentActive && _lastPauseCause == PauseCause.none,
+        processingLoadingOrBuffering:
+            p.processingState == ProcessingState.loading ||
+            p.processingState == ProcessingState.buffering,
+        loadInFlight: loadInFlight,
       );
       if (fault == CoherenceFault.sourcelessIntent) {
         Observability.instance.log(
@@ -1952,30 +3502,127 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
           'niat putar tanpa sumber >4 dtk (trek berjalan: ${engine.current?.title ?? 'null'}) — niat dimatikan agar sesi media kembali koheren',
         );
         unawaited(p.stop());
-      } else if (fault == CoherenceFault.stuckIdle) {
+      } else if (fault == CoherenceFault.frozenPaused) {
+        // Ronde Bedah Sesi: pemain bersumber membeku
+        // dalam keadaan jeda padahal niat putar pengguna masih aktif
+        // dan tidak ada sebab jeda — tidak ada pengawas lain yang
+        // melihat keadaan ini (semua mensyaratkan playing).
+        final frozenCur = engine.current;
         Observability.instance.log(
-          'sesi-zombi',
-          'proses idle macet >10 dtk dengan sumber terpasang ("${engine.current?.title}") — pemulihan L-10',
+          'pemain-beku',
+          '"${frozenCur?.title}" tidak berbunyi >15 dtk tanpa niat jeda (posisi ${p.position.inMilliseconds} ms) — pemulihan L-10',
         );
         unawaited(
           _onPlayerError(
-            StateError('proses idle macet (pengawas koherensi sesi)'),
+            _AttributedError(
+              StateError('pemain beku tanpa niat jeda (pengawas beku-jeda)'),
+              trackKey: frozenCur?.key.toString(),
+              gen: _playGen,
+            ),
+          ),
+        );
+      } else if (fault == CoherenceFault.stuckIdle) {
+        final stuckCur = engine.current;
+        Observability.instance.log(
+          'sesi-zombi',
+          'proses idle macet >10 dtk dengan sumber terpasang ("${stuckCur?.title}") — pemulihan L-10',
+        );
+        unawaited(
+          _onPlayerError(
+            _AttributedError(
+              StateError('proses idle macet (pengawas koherensi sesi)'),
+              trackKey: stuckCur?.key.toString(),
+              gen: _playGen,
+            ),
           ),
         );
       }
+      // Ronde Fase Tangga: kelola jam
+      // upaya (peristiwa kemajuan pemain, evaluasi berhenti + gugur cap
+      // senyap saat berbunyi, catch-all niat aktif, dan terbit cap senyap)
+      // SEBELUM umpan watchdog; selama upaya aktif dan pemain belum
+      // berbunyi-sehat, umpan memakai pasangan terpaku agar guncangan
+      // pemasangan per anak tangga tidak mereset jangkar episode.
+      final attemptNow = DateTime.now();
+      final posMs = p.position.inMilliseconds;
+      final bufMs = p.bufferedPosition.inMilliseconds;
+      final pairChanged =
+          _attemptTickLastPosMs != null &&
+          (posMs != _attemptTickLastPosMs || bufMs != _attemptTickLastBufMs);
+      _attemptTickLastPosMs = posMs;
+      _attemptTickLastBufMs = bufMs;
+      if (pairChanged) {
+        _attemptClock.event(attemptNow);
+      }
+      final attemptCur = engine.current;
+      var soundedStop = false;
+      if (_attemptClock.isActive) {
+        if (attemptCur == null ||
+            attemptCur.key.toString() != _attemptClock.key) {
+          _attemptClock.stop();
+        } else if (!_playIntentActive && !p.playing) {
+          _attemptClock.stop();
+        } else if (p.playing && posMs != _attemptClock.pinnedPositionMs) {
+          _refuteSilentCapOnSound(attemptCur, attemptNow);
+          _attemptClock.stop();
+          soundedStop = true;
+        }
+      }
+      if (attemptCur != null) {
+        _maybeResetRetryBudgetOnSound(p, attemptCur, posMs);
+      }
+      if (!soundedStop &&
+          !_recovering &&
+          !_attemptClock.isActive &&
+          loadInFlight &&
+          _playIntentActive &&
+          attemptCur != null) {
+        _attemptClock.start(
+          attemptCur.key.toString(),
+          attemptNow,
+          positionMs: posMs,
+          bufferedPositionMs: bufMs,
+        );
+      }
+      _publishSilentCap();
+      final usePinnedFeed =
+          _attemptClock.isActive &&
+          !(p.playing && p.processingState == ProcessingState.ready);
+      final feedPosMs =
+          usePinnedFeed ? _attemptClock.pinnedPositionMs : posMs;
+      final feedBufMs =
+          usePinnedFeed ? _attemptClock.pinnedBufferedMs : bufMs;
       // Ronde 8092 (F4): pengawas loading-abadi — keadaan playing +
       // loading/buffering tanpa kemajuan posisi DAN buffer selama
       // 25 dtk tidak dijaga watchdog lain (Stall mensyaratkan ready,
       // Coherence hanya idle). Pemulihan lewat jalur L-10 yang sama.
-      final loadingStage = _loadingWatchdog.feed(
-        playing: p.playing,
-        loadingOrBuffering:
-            p.processingState == ProcessingState.loading ||
-            p.processingState == ProcessingState.buffering,
-        positionMs: p.position.inMilliseconds,
-        bufferedPositionMs: p.bufferedPosition.inMilliseconds,
-        now: DateTime.now(),
-      );
+      // Ronde Bedah Sesi: selama pemulihan berjalan,
+      // umpan loading-watchdog DITANGGUHKAN dan episodenya
+      // dibersihkan (reset) — tembakan di tengah pemulihan hanya
+      // akan mengantre galat susulan untuk trek yang sedang
+      // diperbaiki. Pola reset dipilih agar konsisten dengan
+      // penjaga jendela pengawas lain di tik ini.
+      if (_recovering) _loadingWatchdog.reset();
+      final loadingStage = _recovering
+          ? LoadingStage.none
+          : _loadingWatchdog.feed(
+              // Ronde Niat-Putar: umpan
+              // digerakkan niat sesi, bukan playing mentah — badai
+              // dari keadaan jeda tidak pernah mencapai playing=true
+              // (sumber belum terkomit) sehingga fail-fast C2 mati
+              // di konfigurasi itu (bangku 8111 Skenario 3).
+              intentToPlay: p.playing || _playIntentActive,
+              loadingOrBuffering:
+                  p.processingState == ProcessingState.loading ||
+                  p.processingState == ProcessingState.buffering ||
+                  loadInFlight,
+              positionMs: feedPosMs,
+              bufferedPositionMs: feedBufMs,
+              now: attemptNow,
+              // Ronde Bedah Sesi: fail-fast 6 dtk bila
+              // jaringan terbukti dicurigai untuk trek daring ini.
+              networkSuspect: networkSuspect,
+            );
       if (loadingStage == LoadingStage.fire) {
         final cur = engine.current;
         final stuck = _loadingWatchdog.stuckDuration(DateTime.now());
@@ -1984,7 +3631,13 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
           '"${cur?.title}" proses=${p.processingState.name} posisi=${p.position.inMilliseconds} ms macet ${stuck?.inSeconds ?? LoadingWatchdog.loadingThreshold.inSeconds} dtk — pemulihan L-10',
         );
         unawaited(
-          _onPlayerError(StateError('loading abadi (watchdog loading)')),
+          _onPlayerError(
+            _AttributedError(
+              StateError('loading abadi (watchdog loading)'),
+              trackKey: cur?.key.toString(),
+              gen: _playGen,
+            ),
+          ),
         );
       } else if (loadingStage == LoadingStage.escalated) {
         // Ronde 8092 D1 (R5): episode yang sama berlanjut tanpa
@@ -1996,6 +3649,51 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
           '"${cur?.title}" proses=${p.processingState.name} posisi=${p.position.inMilliseconds} ms tetap tanpa kemajuan sesudah tembakan loading-abadi — paksa maju ke trek berikutnya',
         );
         unawaited(_forceAdvanceAfterLoadingEscalation());
+      }
+      // Ronde 8105 (B-P3): panaskan resolusi kepala gapless berikut
+      // saat sisa trek berjalan ≤20 dtk — anak malas yang belum
+      // teresolusi di batas = pemain diam 28 dtk lalu lewati
+      // (bangku 8105 §3). Best-effort: durasi metadata null =
+      // lewati; trek lokal = lewati (tak butuh resolusi); satu
+      // pemanas pada satu waktu; anggaran & jeda di [gaplessPrewarmDue].
+      if (!_xfMode && p.playing) {
+        final head = _xfHead;
+        final cur = engine.current;
+        final dur = cur?.duration ?? p.duration;
+        if (head != null &&
+            head.providerId != 'local' &&
+            dur != null &&
+            dur > Duration.zero &&
+            _gaplessPrewarmInFlightKey == null) {
+          final remainingMs =
+              dur.inMilliseconds - p.position.inMilliseconds;
+          final now = DateTime.now();
+          if (gaplessPrewarmDue(
+            retryCount: _gaplessPrewarmRetryCount,
+            msSinceLastAttempt: _gaplessPrewarmLastAttemptAt == null
+                ? null
+                : now
+                    .difference(_gaplessPrewarmLastAttemptAt!)
+                    .inMilliseconds,
+            msSinceLastSuccess:
+                _gaplessPrewarmLastSuccessKey == head.key &&
+                        _gaplessPrewarmLastSuccessAt != null
+                    ? now
+                        .difference(_gaplessPrewarmLastSuccessAt!)
+                        .inMilliseconds
+                    : null,
+            remainingMs: remainingMs,
+          )) {
+            // Kepala berganti sejak kegagalan terakhir — anggaran
+            // segar untuk kepala baru ini (cermin disiplin B-P1).
+            if (_gaplessPrewarmFailedKey != null &&
+                _gaplessPrewarmFailedKey != head.key) {
+              _gaplessPrewarmRetryCount = 0;
+              _gaplessPrewarmFailedKey = null;
+            }
+            unawaited(_gaplessPrewarm(head));
+          }
+        }
       }
     });
     // Pengawas isi ulang (v4.4.2): pemicu berbasis peristiwa bisa terlewat
@@ -2096,6 +3794,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       }
       // D-07 untuk mode acak (Ronde 8075): pref menimpa mode snapshot.
       await _reconcileShufflePrefsAfterRestore();
+      _tailMutVersion++;
       // Jatuh-bersih (Ronde Bug Notifikasi): snapshot MENYATAKAN sesi
       // (currentRef dan/atau entri seksi) tetapi tak satu pun treknya ada
       // di katalog — sesi itu tidak akan pernah bisa dipulihkan, dan
@@ -2170,16 +3869,57 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     if (d != null) _attributeDuration(d);
   }
 
+  void _maybeResetRetryBudgetOnSound(AudioPlayer p, Track cur, int posMs) {
+    final k = cur.key.toString();
+    if (!_urlAttempts.containsKey(k)) return;
+    final idx = p.currentIndex;
+    final soundingKey =
+        (!_xfMode && idx != null && idx >= 0 && idx < _sourceTracks.length)
+        ? _sourceTracks[idx].key
+        : null;
+    final matchesCommitted =
+        !_xfMode ? soundingKey == cur.key : _lastCommittedSourceKey == k;
+    if (shouldResetRetryBudgetOnSound(
+      playing: p.playing,
+      ready: p.processingState == ProcessingState.ready,
+      positionMs: posMs,
+      matchesCommittedTrack: matchesCommitted,
+      installBusy: _xfMode && _xfInstallBusy,
+    )) {
+      _urlAttempts.remove(k);
+      _ladderAdvances.remove(k);
+      _anchorBuildFailedKeys.remove(k);
+    }
+  }
+
   void _attributeDuration(Duration d) {
     if (d <= Duration.zero) return;
-    final idx = _activePlayer.currentIndex;
-    if (idx == null || idx < 0 || idx >= _sourceTracks.length) return;
-    final target = _sourceTracks[idx];
+    final Track target;
+    int? gaplessIdx;
+    if (_xfMode) {
+      final cur = engine.current;
+      if (!canAttributeCrossfadeDuration(
+        xfMode: true,
+        installBusy: _xfInstallBusy,
+        currentKey: cur?.key,
+        committedKey: _lastCommittedSourceKey,
+      )) {
+        return;
+      }
+      target = cur!;
+    } else {
+      final idx = _activePlayer.currentIndex;
+      if (idx == null || idx < 0 || idx >= _sourceTracks.length) return;
+      gaplessIdx = idx;
+      target = _sourceTracks[idx];
+    }
     final known = target.duration;
     if (known != null && (known - d).abs() <= const Duration(seconds: 2))
       return;
     if (engine.noteDuration(target.key, d)) {
-      _sourceTracks[idx] = target.copyWith(duration: d);
+      if (gaplessIdx != null) {
+        _sourceTracks[gaplessIdx] = target.copyWith(duration: d);
+      }
       if (engine.current?.key == target.key) {
         final updated = engine.current!;
         mediaItem.add(_toMediaItem(updated));
@@ -2199,6 +3939,15 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     final cur = engine.current;
     if (cur == null || cur.duration != null || pos < const Duration(seconds: 2))
       return;
+    if (_xfMode &&
+        !canAttributeCrossfadeDuration(
+          xfMode: true,
+          installBusy: _xfInstallBusy,
+          currentKey: cur.key,
+          committedKey: _lastCommittedSourceKey,
+        )) {
+      return;
+    }
     final now = DateTime.now();
     if (_durationPullKey == cur.key &&
         now.difference(_durationPullAt) < const Duration(seconds: 6)) {
@@ -2211,17 +3960,18 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   }
 
   void _scheduleSave({bool immediate = false}) {
-    if (engine.current == null) return;
-    // D-06: posisi snapshot diturunkan dari posisi LIVE pemain aktif — sumber
-    // kebenaran yang sama dengan yang dilihat UI. Field _lastPosition hanya
-    // cadangan bila pemain sedang tak bersumber; ia pernah terbukti dinolkan
-    // jalur bangun-ulang xf sesaat sebelum simpan jeda, sehingga snapshot
-    // persisten 0 dan sesi pulih selalu mulai dari 0:00.
-    var posMs = _lastPosition.inMilliseconds;
-    if (_activePlayer.audioSource != null) {
-      final live = _activePlayer.position.inMilliseconds;
-      if (live > 0) posMs = live;
-    }
+    final cur = engine.current;
+    if (cur == null) return;
+    final p = _activePlayer;
+    final posMs = resolveSnapshotPositionMs(
+      currentKey: cur.key.toString(),
+      committedKey: _lastCommittedSourceKey,
+      hasAudioSource: p.audioSource != null,
+      livePositionMs: p.position.inMilliseconds,
+      lastPositionMs: _lastPosition.inMilliseconds,
+      installBusy: _xfMode && _xfInstallBusy,
+      pendingRestoreSeekMs: _pendingRestoreSeek?.inMilliseconds,
+    );
     final snap = engine.snapshot(positionMs: posMs);
     // D-34: volume ikut disimpan L-16 (faktor volume aplikasi — satu-satunya
     // volume milik aplikasi; volume sistem adalah milik perangkat).
@@ -2232,12 +3982,34 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   // ---------------- sumber audio (jendela) ----------------
   /// Anak sumber untuk trek lanjutan jendela: dibangun pada anak tangga pemenang
   /// lengket, non-ketat (kegagalan resolusi trek itu menurun ke proxy untuknya saja).
-  Future<AudioSource> _childFor(Track t) =>
-      _ladder.childFor(t, _ladder.stickyRung);
+  /// Ronde 8097: laporan format anak dikomit SEKETIKA — anak ini
+  /// terpasang langsung ke sumber yang hidup (perluasan jendela /
+  /// sisip ekor bedah), jadi formatnya adalah format anak terpasang
+  /// untuk trek itu sampai ada komit yang lebih baru.
+  Future<AudioSource> _childFor(Track t, {bool Function()? stillWanted}) {
+    // Ronde 8099: potret epoch sajian sebelum anak dibangun —
+    // komit seketika anak ini tidak boleh menghapus sajian yang
+    // tiba selama pembangunannya sendiri.
+    final epochAtStart = _formatBook.servingEpoch;
+    return _ladder.childFor(
+      t,
+      _ladder.stickyRung,
+      stillWanted: stillWanted,
+      // Ronde 8100: sisipan ini TIDAK mengganti anak yang sedang
+      // berbunyi — catatan untuk kunci yang sedang berbunyi
+      // disimpan tertunda oleh buku, bukan diterapkan.
+      onChildFormat: (info) => _commitAttemptFormats(
+          {t.key: info}, 'anak-terpasang',
+          servingEpochAtStart: epochAtStart,
+          replacesSoundingChild: false),
+    );
+  }
 
   /// Jalur debug Diagnostik Putar: anak sumber PERSIS seperti yang dibangun handler
   /// untuk trek awal jendela (ketat, pada anak tangga pemenang lengket saat ini) —
   /// langkah D menguji jalur asli, bukan tiruannya.
+  /// Ronde 8097: TANPA laporan format — uji Diagnostik tidak lagi
+  /// mengubah penanda Player (bedah 8097 butir D4).
   Future<AudioSource> debugChildSource(Track t) =>
       _ladder.childFor(t, _ladder.stickyRung, strict: true);
 
@@ -2256,6 +4028,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     required String what,
     int? gen,
     bool firstOnly = false,
+    bool userCommand = false,
   }) async {
     try {
       await _buildSource(
@@ -2264,6 +4037,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         what: what,
         gen: gen,
         firstOnly: firstOnly,
+        userCommand: userCommand,
       );
       return true;
     } catch (e, st) {
@@ -2274,20 +4048,32 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       // Ronde 8054: resolusi dibuang dari antrean DIRECT karena sudah
       // dikalahkan — juga normal, bukan insiden, bukan pemberitahuan.
       if (e is DirectSuperseded) return false;
+      // Ronde Fase Tangga (8116, T5): tangga dipotong di pintu — mesin
+      // L-10 yang diantrekan memiliki pernyataan gagal & notisnya; jangan
+      // catat 'build-source-gagal' dan jangan tampilkan notis gagal siap.
+      if (e is _SuspectDoorCut) return false;
       // v4.1: catat rantai galat LENGKAP (kode + pesan + sebab) — log v4 hanya memuat
       // "(0) Source error" generik sehingga sebab sebenarnya tak terlihat.
       Observability.instance.log(
         'build-source-gagal',
         '$what: ${describeError(e, st)}',
       );
-      // D-22: penolakan wilayah dinyatakan apa adanya, bukan "gagal menyiapkan".
-      if (e is RegionUnavailableException) {
-        notices.add(l10n.noticeRegionUnavailable);
-      } else {
-        notices.add(l10n.noticePrepareFail(what));
-      }
+      _emitPrepareFailureNotice(e, what);
       return false;
     }
+  }
+
+  /// Rincian galat anak tangga untuk log insiden (Ronde 8098, butir 1
+  /// bedah adaptif): describeError penuh + bidang sebab natif
+  /// tersendiri untuk galat pemain — diekstrak dari segmen natif yang
+  /// ditanam tambalan just_audio (lihat extractNativeCause). Bila
+  /// platform tidak mengirim segmen itu, ketiadaannya dicatat
+  /// eksplisit ("tidak terkirim platform") — temuan itu sendiri
+  /// bernilai di Diagnosis, dan tidak ada sebab yang dikarang.
+  String _ladderFailureDetail(Object e, StackTrace st) {
+    final base = describeError(e, st);
+    if (e is! PlayerException) return base;
+    return '$base · sebab natif: ${extractNativeCause(e) ?? 'tidak terkirim platform'}';
   }
 
   /// Membangun ulang sumber dari [fromFullIndex] (posisi & status putar dipertahankan).
@@ -2300,113 +4086,259 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     String what = 'sumber',
     int? gen,
     bool firstOnly = false,
+    bool honorDoor = true,
+    bool userCommand = false,
   }) async {
+    final entryToken = _playGen;
     final full = engine.fullQueue;
     if (full.isEmpty) {
       _source = null;
       _sourceTracks = [];
+      // Ronde 8100: tak ada sumber — simpanan tertunda tak lagi
+      // punya instans pemilik; pelacak indeks mulai dari awal.
+      _formatBook.clearPending();
+      _lastBookSourceIndex = -1;
       return;
     }
-    final start = fromFullIndex.clamp(0, full.length - 1);
-    // v4.4 (cacat ketukan menumpuk): perintah putar membangun jendela DUA TAHAP —
-    // tahap 1 hanya trek awal (satu resolusi ketat) sehingga ketuk→bunyi cepat;
-    // sisa jendela ditambahkan di latar oleh _extendSourceToQueue. Dulu seluruh
-    // jendela (≤60 trek) diresolusi serial sebelum bunyi pertama.
-    final end = (start + (firstOnly ? 1 : 60)).clamp(0, full.length);
-    final window = full.sublist(start, end);
-    await _ladder.run(
-      attempt: (rung) async {
-        final children = <AudioSource>[];
-        for (var i = 0; i < window.length; i++) {
-          // Ronde 8092 (F2): cek generasi DI TENGAH pembangunan —
-          // pembangunan yang sudah dikalahkan berhenti di anak ini,
-          // bukan sesudah seluruh jendela (hingga 60 anak) selesai.
+    _gaplessBuildsInFlight++;
+    _gaplessBuildGen = gen ?? entryToken;
+    try {
+      final start = fromFullIndex.clamp(0, full.length - 1);
+      // v4.4 (cacat ketukan menumpuk): perintah putar membangun jendela DUA TAHAP —
+      // tahap 1 hanya trek awal (satu resolusi ketat) sehingga ketuk→bunyi cepat;
+      // sisa jendela ditambahkan di latar oleh _extendSourceToQueue. Dulu seluruh
+      // jendela (≤60 trek) diresolusi serial sebelum bunyi pertama.
+      final end = (start + (firstOnly ? 1 : 60)).clamp(0, full.length);
+      final window = full.sublist(start, end);
+      final effectiveHonorDoor = honorDoor && !userCommand;
+      if (_shouldCutLadderAtDoor(window.first,
+          honorDoor: effectiveHonorDoor, via: 'gapless')) {
+        final capAgeSec =
+            DateTime.now().difference(_lastNetworkRejectAt!).inSeconds;
+        Observability.instance.log(
+          'tangga-dipotong-di-pintu',
+          '"${window.first.title}" jalur=gapless (umur cap $capAgeSec dtk)',
+        );
+        unawaited(
+          _onPlayerError(
+            _AttributedError(
+              StateError('tangga dipotong di pintu — vonis suspect segar'),
+              trackKey: window.first.key.toString(),
+              gen: gen ?? entryToken,
+              isDoorCut: true,
+              userCommand: userCommand,
+            ),
+          ),
+        );
+        throw const _SuspectDoorCut();
+      }
+      // Ronde 8097: laporan format dikumpulkan PER PERCOBAAN tangga;
+      // hanya milik percobaan yang menang yang dikomit ke buku format
+      // pemenang sesudah run() kembali (lihat _commitAttemptFormats).
+      Map<TrackKey, StreamInfo?>? winningRecords;
+      // Ronde 8099: potret epoch sajian milik percobaan yang sama
+      // dengan winningRecords (diambil di awal closure percobaan).
+      int? winningServingEpoch;
+      // Ronde 8098: penyiapan coba-ulang adaptif segar melaporkan
+      // penolakan DIRECT trek kepala (itu cara cache-nya dibuang);
+      // onRungFailed pembangunan ini tidak boleh melaporkannya sekali
+      // lagi — penghitungan tersangka/pengecualian resolver tetap
+      // satu laporan per pembangunan, persis seperti sebelum ronde ini.
+      var adaptiveRejectionReported = false;
+      await _ladder.run(
+        attempt: (rung) async {
+          if (_isStaleBuild(gen, entryToken, window.first)) {
+            throw const _Superseded();
+          }
+          final headTrack = window.first;
+          if (headTrack.key == engine.current?.key) {
+            final ap = _activePlayer;
+            _attemptClock.start(
+              headTrack.key.toString(),
+              DateTime.now(),
+              positionMs: ap.position.inMilliseconds,
+              bufferedPositionMs: ap.bufferedPosition.inMilliseconds,
+            );
+          }
+          final records = <TrackKey, StreamInfo?>{};
+          winningRecords = records;
+          winningServingEpoch = _formatBook.servingEpoch;
+          final children = <AudioSource>[];
+          for (var i = 0; i < window.length; i++) {
+            // Ronde 8092 (F2): cek generasi DI TENGAH pembangunan —
+            // pembangunan yang sudah dikalahkan berhenti di anak ini,
+            // bukan sesudah seluruh jendela (hingga 60 anak) selesai.
+            if (gen != null && gen != _playGen) {
+              Observability.instance.log(
+                'muat-dibatalkan-generasi',
+                '$what: pembangunan dihentikan di anak ${i + 1}/${window.length} — generasi $gen kalah oleh $_playGen',
+              );
+              throw const _Superseded();
+            }
+            if (entryToken != _playGen) throw const _Superseded();
+            // Trek awal jendela KETAT: ialah yang dimuat setAudioSource sekarang —
+            // kegagalannya pada anak ini harus menggugurkan anak tangganya.
+            // Ronde 8054: pembangunan bergenerasi meneruskan pemeriksaan
+            // kehendaknya ke resolusi — pekerjaan yang sudah dikalahkan
+            // dibuang dari antrean resolusi berseri sebelum dieksekusi,
+            // bukan sesudah menghabiskan resolusi penuh.
+            children.add(
+              await _ladder.childFor(
+                window[i],
+                rung,
+                strict: i == 0,
+                stillWanted: gen == null ? null : () => gen == _playGen,
+                onChildFormat: (info) => records[window[i].key] = info,
+              ),
+            );
+          }
+          _source = ConcatenatingAudioSource(children: children);
+          _sourceTracks = window;
+          _skipTargets.clear();
+          _lastBookSourceIndex = -1;
+          // Ronde 8092 D1 (R4): titik komit generasi ATOMIK — pemeriksaan
+          // terakhir menempel TEPAT sebelum setAudioSource, tanpa await
+          // di antaranya (penugasan di atas sinkron), sehingga
+          // pembangunan yang sudah kalah TIDAK sempat terpasang.
+          // Penjaga pasca-pasang di bawah tetap sebagai jaring kedua.
           if (gen != null && gen != _playGen) {
+            // Ronde 8092 (F6): catat pembatalan di titik komit.
             Observability.instance.log(
               'muat-dibatalkan-generasi',
-              '$what: pembangunan dihentikan di anak ${i + 1}/${window.length} — generasi $gen kalah oleh $_playGen',
+              '$what: pembangunan gugur di titik komit — generasi $gen kalah oleh $_playGen',
             );
             throw const _Superseded();
           }
-          // Trek awal jendela KETAT: ialah yang dimuat setAudioSource sekarang —
-          // kegagalannya pada anak ini harus menggugurkan anak tangganya.
-          // Ronde 8054: pembangunan bergenerasi meneruskan pemeriksaan
-          // kehendaknya ke resolusi — pekerjaan yang sudah dikalahkan
-          // dibuang dari antrean resolusi berseri sebelum dieksekusi,
-          // bukan sesudah menghabiskan resolusi penuh.
-          children.add(
-            await _ladder.childFor(
-              window[i],
-              rung,
-              strict: i == 0,
-              stillWanted: gen == null ? null : () => gen == _playGen,
-            ),
+          if (entryToken != _playGen) throw const _Superseded();
+          _playerOwners[_player] = (
+            trackKey: window.first.key.toString(),
+            gen: gen ?? entryToken,
           );
-        }
-        _source = ConcatenatingAudioSource(children: children);
-        _sourceTracks = window;
-        // Ronde 8092 D1 (R4): titik komit generasi ATOMIK — pemeriksaan
-        // terakhir menempel TEPAT sebelum setAudioSource, tanpa await
-        // di antaranya (penugasan di atas sinkron), sehingga
-        // pembangunan yang sudah kalah TIDAK sempat terpasang.
-        // Penjaga pasca-pasang di bawah tetap sebagai jaring kedua.
-        if (gen != null && gen != _playGen) {
-          // Ronde 8092 (F6): catat pembatalan di titik komit.
-          Observability.instance.log(
-            'muat-dibatalkan-generasi',
-            '$what: pembangunan gugur di titik komit — generasi $gen kalah oleh $_playGen',
+          await _player.setAudioSource(
+            _source!,
+            initialIndex: 0,
+            initialPosition: _pendingRestoreSeek ?? _lastPosition,
+            preload: true,
           );
-          throw const _Superseded();
-        }
-        await _player.setAudioSource(
-          _source!,
-          initialIndex: 0,
-          initialPosition: _pendingRestoreSeek ?? _lastPosition,
-          preload: true,
-        );
-        _sourceBuiltThisProcess = true;
-        // Ronde 8092 D2 (R7d): komit sumber untuk kunci BARU adalah
-        // perpindahan trek terkomit — reset penghitung gagal beruntun
-        // di titik tunggal ini (menutup jalur penggantian sumber:
-        // jumpTo/eskalasi/bangun firstOnly yang dulu tak pernah
-        // me-reset karena peristiwa indeks tak berganti kunci).
-        _resetFailuresOnCommittedKey(window.first.key.toString());
-        // _pendingRestoreSeek SENGAJA tidak dibersihkan di sini: konsumen
-        // (play() sesi pulih) menindaklanjuti dengan seek eksplisit lalu
-        // membersihkannya — initialPosition terbukti bisa terbuang senyap
-        // untuk anak sumber proxy/resolving (D-06, bukti emulator).
-      },
-      // Ronde 8054: galat kelas BATAL (pembangunan dikalahkan / resolusi
-      // dibuang dari antrean) bukan kegagalan anak tangga — tangga tidak
-      // menaiki anak berikutnya untuk pekerjaan yang sudah mati.
-      isAbortError: (e) => e is _Superseded || e is DirectSuperseded,
-      onRungFailed: (rung, e, st) {
-        // v4.3: anak tangga yang gugur karena disela muat lain bukan kegagalan.
-        if (isInterruptionError(e)) return;
-        if (e is _Superseded) return;
-        // Tahap 3: kegagalan anak ADAPTIF di dalam tangga tidak pernah
-        // mencapai _onPlayerError (tangga maju sendiri di sini) — tanpa
-        // laporan ini resolver DIRECT tak tahu URL-nya ditolak: sesi
-        // minter basi tak disegarkan dan cache resolver menyajikan URL
-        // tertolak yang sama berulang. Terbukti di emulator build
-        // 6030/6031 (sabotase sig: putar pulih lewat muxed, tetapi
-        // direct-sesi-segar tak pernah tercatat). Trek ketat jendela
-        // ialah yang kegagalannya menggugurkan anak tangga ini.
-        if (rung == LoadLadder.rungAdaptiveUri && window.isNotEmpty) {
-          final head = window.first;
-          if (_resolvedDirect[head.key] == true) {
-            directRejectedHook?.call(head);
+          if (_isStaleBuild(gen, entryToken, window.first)) {
+            Observability.instance.log(
+              'muat-dibatalkan-generasi',
+              '$what: pembangunan gugur sesudah setAudioSource — generasi $gen/$entryToken kalah oleh $_playGen',
+            );
+            throw const _Superseded();
           }
+          _sourceBuiltThisProcess = true;
+          // Ronde 8092 D2 (R7d): komit sumber untuk kunci BARU adalah
+          // perpindahan trek terkomit — reset penghitung gagal beruntun
+          // di titik tunggal ini (menutup jalur penggantian sumber:
+          // jumpTo/eskalasi/bangun firstOnly yang dulu tak pernah
+          // me-reset karena peristiwa indeks tak berganti kunci).
+          _resetFailuresOnCommittedKey(window.first.key.toString());
+          // _pendingRestoreSeek SENGAJA tidak dibersihkan di sini: konsumen
+          // (play() sesi pulih) menindaklanjuti dengan seek eksplisit lalu
+          // membersihkannya — initialPosition terbukti bisa terbuang senyap
+          // untuk anak sumber proxy/resolving (D-06, bukti emulator).
+        },
+        // Ronde 8054 / B-04: galat kelas BATAL (pembangunan dikalahkan, resolusi
+        // dibuang dari antrean, atau interupsi) menghentikan tangga seketika.
+        isAbortError: isLadderAbortError,
+        // Ronde 8098 (butir 3 bedah adaptif): SATU coba-ulang anak
+        // adaptif dengan resolusi segar sebelum tangga maju/demosi.
+        prepareAdaptiveRetry: (e, st) async {
+          if (isInterruptionError(e)) return false;
+          if (gen != null && gen != _playGen) return false;
+          if (window.isEmpty) return false;
+          final head = window.first;
+          if (_isStaleBuild(gen, entryToken, head)) return false;
+          if (_resolvedDirect[head.key] != true) return false;
+          adaptiveRejectionReported = true;
+          _noteDirectRejected(head);
+          Observability.instance.log(
+            'tangga-coba-ulang',
+            'anak ${LoadLadder.rungAdaptiveUri + 1} (${LoadLadder.rungLabel(LoadLadder.rungAdaptiveUri)}) gugur saat muat untuk $what — cache "${head.title}" dibuang, SATU coba-ulang resolusi segar: ${_ladderFailureDetail(e, st)}',
+          );
+          return true;
+        },
+        onRungFailed: (rung, e, st) {
+          final head = window.isEmpty ? null : window.first;
+          if (shouldSkipRungFailureCap(
+            isInterruption: isInterruptionError(e),
+            isAbort: e is _Superseded || e is DirectSuperseded,
+            superseded: _isStaleBuild(gen, entryToken, head),
+            trackMatchesCurrent: head == null || head.key == engine.current?.key,
+          )) {
+            return;
+          }
+          // Ronde Bedah Sesi: anak tangga gugur = cap
+          // kegagalan jaringan untuk fail-fast loading.
+          _noteNetworkCap();
+          _attemptClock.event(DateTime.now());
+          if (rung == LoadLadder.rungAdaptiveUri && window.isNotEmpty) {
+            final head = window.first;
+            if (!adaptiveRejectionReported &&
+                _resolvedDirect[head.key] == true) {
+              _noteDirectRejected(head);
+            }
+          }
+          Observability.instance.log(
+            'tangga-muat-gagal',
+            'anak ${rung + 1}/${LoadLadder.rungCount} (${LoadLadder.rungLabel(rung)}) untuk $what: ${_ladderFailureDetail(e, st)}',
+          );
+        },
+      );
+      // Ronde 8097: tangga punya pemenang — komit laporan format
+      // milik percobaan pemenang itu ke buku format pemenang.
+      final won = winningRecords;
+      if (won != null) {
+        _commitAttemptFormats(won, 'tangga',
+            servingEpochAtStart: winningServingEpoch);
+        _formatBook.clearPending();
+        _lastBookSourceIndex = -1;
+      }
+      if (gen != null && gen != _playGen)
+        return; // dikalahkan saat memasang: jangan putar
+      if (_isStaleBuildGen(gen, entryToken)) return;
+      // Perbaikan TEMUAN-8103-1 (Ronde 8103): muat gain trek yang
+      // akan berbunyi dari SEMUA sumber SEBELUM volume diterapkan.
+      final head = engine.current;
+      if (head != null) await _gainFor(head);
+      // Ronde 8103 (C2): sumber baru terkomit — terapkan volume untuk
+      // trek kepala SEKARANG (gainnya baru saja disinkronkan corong
+      // komit di atas).
+      await _applyVolume();
+      if (_isStaleBuildGen(gen, entryToken)) return;
+      _refreshNormalizationVisWant();
+      if (_tailMutationPendingBuild) {
+        _tailMutationPendingBuild = false;
+        if (!firstOnly && _gaplessBuildsInFlight <= 1) {
+          unawaited(_syncTailAfterMutation('mutasi-selama-muat'));
         }
-        Observability.instance.log(
-          'tangga-muat-gagal',
-          'anak ${rung + 1}/${LoadLadder.rungCount} (${LoadLadder.rungLabel(rung)}) untuk $what: ${describeError(e, st)}',
+      }
+      if (autoplay) {
+        // Ronde C4 (Paket A): AudioPlayer.play() di just_audio baru
+        // menyelesaikan Future-nya saat jeda/berhenti/lagu tamat.
+        unawaited(
+          _player.play().catchError((Object e, StackTrace st) {
+            if (isInterruptionError(e)) return;
+            Observability.instance.log('putar-gagal', describeError(e, st));
+          }),
         );
-      },
-    );
-    if (gen != null && gen != _playGen)
-      return; // dikalahkan saat memasang: jangan putar
-    if (autoplay) await _player.play();
+        final silenceHead = engine.current;
+        if (silenceHead != null) {
+          if (_trackStartedKey != silenceHead.key) {
+            _stampTrackStarted(silenceHead.key);
+          }
+          unawaited(_silenceOnTrackStarted(silenceHead));
+          unawaited(_autoEqOnTrackStarted(silenceHead));
+        }
+      }
+    } finally {
+      _gaplessBuildsInFlight--;
+      if (_gaplessBuildsInFlight == 0) {
+        _gaplessBuildGen = null;
+        _tailMutationPendingBuild = false;
+      }
+    }
   }
 
   /// Menyelaraskan jendela: bila indeks berjalan mendekati tepi, geser jendela tanpa menghentikan bunyi.
@@ -2466,52 +4398,63 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     // jendela [_sourceTracks] tidak berubah; selaraskan engine ke trek itu
     // lewat kuncinya.
     if (sourceIndex < 0 || sourceIndex >= _sourceTracks.length) return;
+    final prevSourceIndex = _lastBookSourceIndex;
+    // Ronde 8100: transisi indeks MAJU = instans baru mulai
+    // berbunyi (termasuk kemajuan berkunci SAMA, yang melewati
+    // penjaga perubahan-kunci di bawah) — promosikan catatan
+    // tertunda milik instans itu agar label mengikuti instans
+    // yang berbunyi. Transisi mundur tidak mempromosikan:
+    // instans tujuannya sudah pernah berbunyi.
+    if (sourceIndex > _lastBookSourceIndex) {
+      _promotePendingFor(_sourceTracks[sourceIndex].key);
+    }
+    _lastBookSourceIndex = sourceIndex;
     final t = _sourceTracks[sourceIndex];
-    if (engine.current?.key != t.key) {
-      // Perpindahan alami (selesai / lewati oleh player): tutup buku trek sebelumnya.
+    final dir = classifyGaplessIndexTransition(
+      prevIndex: prevSourceIndex,
+      newIndex: sourceIndex,
+      currentKey: engine.current?.key,
+      targetKey: t.key,
+    );
+    if (dir != IndexTransitionDirection.none) {
+      // Perpindahan alami / lewati oleh player: tutup buku trek sebelumnya.
       final prev = engine.current;
-      final fullIndex = engine.fullIndexOf(t.key);
-      if (fullIndex < 0) {
-        // v4.4 (audit transport): tujuan TIDAK ada di antrean maju — ini gerak
-        // MUNDUR pemutar (Sebelumnya). Trek tujuan sudah terkonsumsi dari
-        // seksi-seksinya; dulu cabang ini `return` diam-diam sehingga pemutar
-        // memutar trek sebelumnya sementara UI/notifikasi tetap menunjuk trek
-        // lama (Sebelumnya tampak mati / judul desinkron). Pulihkan dari
-        // riwayat sesi; buku trek yang ditinggalkan ditutup sebagai belum
-        // selesai (lompatan manual, bukan penyelesaian alami).
+      final effIdx = dir == IndexTransitionDirection.forward
+          ? engine.effectiveQueue.indexWhere((x) => x.key == t.key)
+          : -1;
+      if (dir == IndexTransitionDirection.backward || effIdx < 0) {
+        // v4.4 (audit transport): gerak MUNDUR pemutar (Sebelumnya).
         final p = engine.playedIndexOf(t.key);
         if (p < 0) return;
         if (prev != null) _closeTrackEvent(prev, completed: false);
         engine.restorePlayed(p);
+        _tailMutVersion++;
         mediaItem.add(_toMediaItem(t));
-        _trackStartedAt = DateTime.now();
+        _stampTrackStarted(t.key);
         _lastPosition = Duration.zero;
         _consecutiveFailures = 0;
+        _lastCommittedSourceKey = t.key.toString();
+        _lastCommittedTrack = t;
+        _urlAttempts.remove(t.key.toString());
         _ladderAdvances.remove(t.key.toString());
+        _playerOwners[_player] = (trackKey: t.key.toString(), gen: _playGen);
         _emitQueue();
+        // Ronde 8103 (C2): trek hasil pulih ini yang berbunyi —
+        // gainnya yang berlaku, bukan gain trek yang ditinggalkan.
+        unawaited(_gainFor(t).then((_) => _applyVolume()));
+        _refreshNormalizationVisWant();
+        // Ronde C4: trek hasil pulih riwayat mulai berbunyi — rencana
+        // potong + kepala untuk instans ini.
+        unawaited(_silenceOnTrackStarted(t));
+        unawaited(_autoEqOnTrackStarted(t));
         final dNow = _activePlayer.duration;
         if (dNow != null) _attributeDuration(dNow);
         unawaited(_maybeRefill());
         return;
       }
-      // Ronde 8063: perpindahan indeks maju ini bisa merupakan
-      // seekToNext PERINTAH yang baru saja dijalankan skipToNext —
-      // bagi listener indeks, bentuknya sama dengan selesai alami.
-      // Bila trek tujuan cocok dengan penanda perintah yang masih
-      // segar, tutup buku seperti biasa (statistik tidak berubah)
-      // tetapi JANGAN bangunkan kait akhir alami: timer tidur mode
-      // akhir-lagu harus tetap terpasang untuk lagu hasil lompatan.
-      var fireNaturalEnd = true;
-      final skipKey = _skipTargetKey;
-      final skipAt = _skipTargetAt;
-      if (skipKey != null &&
-          skipKey == t.key &&
-          skipAt != null &&
-          DateTime.now().difference(skipAt) < const Duration(seconds: 5)) {
-        fireNaturalEnd = false;
-        _skipTargetKey = null;
-        _skipTargetAt = null;
-      }
+      final fullIndex = 1 + effIdx;
+      // Ronde 8063 / B-05: cocokkan dengan antrean target lompatan perintah.
+      final fireNaturalEnd = !_skipTargets.consume(t.key, DateTime.now());
       if (prev != null) {
         _closeTrackEvent(prev,
             completed: true, fireNaturalEnd: fireNaturalEnd);
@@ -2520,17 +4463,29 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         // akhir alami.
         if (fireNaturalEnd) _logAkhirAlami(prev.key, t.key, 'indeks');
       }
-      // Selaraskan engine: lompat internal tanpa membuang manual (advance semantik ditangani di sini).
-      _syncEngineTo(fullIndex);
+      // Selaraskan engine: lompat internal tanpa membuang manual (B-20 izinkan kunci sama).
+      _syncEngineToCore(fullIndex, allowSameKey: true);
       mediaItem.add(_toMediaItem(t));
-      _trackStartedAt = DateTime.now();
+      _stampTrackStarted(t.key);
       _lastPosition = Duration.zero;
       _consecutiveFailures = 0;
+      _lastCommittedSourceKey = t.key.toString();
+      _lastCommittedTrack = t;
+      _urlAttempts.remove(t.key.toString());
       _ladderAdvances.remove(t.key.toString());
       // Ronde 8092 D1 (R2): trek ini benar-benar berganti/berbunyi —
       // episode galat jangkarnya selesai, penanda beracun dibersihkan.
       _anchorBuildFailedKeys.remove(t.key.toString());
+      _playerOwners[_player] = (trackKey: t.key.toString(), gen: _playGen);
       _emitQueue();
+      // Ronde 8103 (C2): gain mengikuti trek yang BARU berbunyi —
+      // muat sumber gainnya lalu terapkan.
+      unawaited(_gainFor(t).then((_) => _applyVolume()));
+      _refreshNormalizationVisWant();
+      // Ronde C4: maju gapless ke trek baru — rencana potong + kepala
+      // untuk instans trek pendatang.
+      unawaited(_silenceOnTrackStarted(t));
+      unawaited(_autoEqOnTrackStarted(t));
       // Durasi trek baru mungkin sudah diketahui pemutar saat transisi.
       final dNow = _activePlayer.duration;
       if (dNow != null) _attributeDuration(dNow);
@@ -2544,7 +4499,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   }
 
   /// Menyelaraskan engine.current ke posisi fullIndex dengan memangkas seksi-seksi secara konsisten.
-  void _syncEngineTo(int fullIndex) {
+  void _syncEngineToCore(int fullIndex, {bool allowSameKey = false}) {
     final full = engine.fullQueue;
     final target = full[fullIndex];
     // Konsumsi dari depan: semua sebelum target dibuang dari seksi asalnya.
@@ -2575,8 +4530,11 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     }
     // Current lama masuk riwayat sesi (audit v4.4) — bahan pemulihan gerak mundur.
     final old = engine.current;
-    if (old != null && old.key != target.key) engine.played.add(old);
+    if (old != null && (allowSameKey || old.key != target.key)) {
+      engine.played.add(old);
+    }
     engine.current = target;
+    _tailMutVersion++;
     // Siklus Jujur (Ronde 8075): jalur sinkron ini adalah pintu utama
     // perpindahan lagu di jalur gapless — catat lagu berjalan baru.
     engine.noteCycleCurrent();
@@ -2584,16 +4542,22 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
 
   void _closeTrackEvent(Track t,
       {required bool completed, bool fireNaturalEnd = true}) {
-    final listened = DateTime.now().difference(_trackStartedAt).inMilliseconds;
+    final eval = evaluateTrackClose(
+      closingKey: t.key,
+      startedKey: _trackStartedKey,
+      startedAt: _trackStartedAt,
+      now: DateTime.now(),
+    );
+    _trackStartedKey = null;
+    final listened = eval.listenedMs;
     final dur = t.duration?.inMilliseconds ?? 0;
     final done = completed && (dur == 0 || listened >= dur * 0.8);
     if (done) engine.noteCompleted(t);
     // Mode Samaran (Ronde 8074): pencatatan riwayat + scrobble dilompati
-    // SELURUHNYA — bukan ditulis lalu disembunyikan. Mekanika sesi
-    // (noteCompleted di atas, kait akhir alami di bawah) tetap berjalan:
-    // yang dibekukan hanya jejak selera/riwayat.
+    // SELURUHNYA — dan trek yang belum pernah mulai berbunyi (F-04) tidak
+    // mencemari riwayat atau scrobble dengan stempel waktu trek sebelumnya.
     final samaran = samaranOn;
-    if (!samaran) {
+    if (!samaran && eval.shouldLog) {
       db.logPlayback(
         t,
         listenedMs: listened,
@@ -2613,11 +4577,6 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     }
     // Kait F2 (Lanjut Besok): hanya akhir ALAMI yang membangunkan timer
     // mode akhir-lagu — skip manual menutup trek dengan completed=false.
-    // Satu pengecualian bentuk: perpindahan indeks maju perintah
-    // skipToNext di _onIndexChanged tetap ditutup completed=true
-    // (buku statistik sama seperti sebelumnya) tetapi memanggil
-    // dengan fireNaturalEnd: false — lompatan perintah BUKAN akhir
-    // alami (Ronde 8063).
     if (completed && fireNaturalEnd) {
       try {
         onNaturalTrackEnd?.call();
@@ -2727,6 +4686,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         } else if (engine.shuffle == ShuffleMode.pure) {
           engine.honestOrderAutoplayTail(tailFrom);
         }
+        _tailMutVersion++;
         // Tambahkan anak sumber untuk item baru yang masuk jendela.
         await _extendSourceToQueue();
         // Cacat v4.4.2-2 (jalur terakhir): bila trek berjalan SUDAH selesai
@@ -2787,6 +4747,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   /// yang sudah punya sambungan diselaraskan ke jendela, antrean yang masih
   /// kosong diisi paksa lebih dulu lalu dilanjutkan.
   Future<void> _onPlaybackCompleted() async {
+    final entryToken = _playGen;
     if (engine.repeat == RepeatMode.one)
       return; // Repeat-Satu: loop pemain menangani sendiri
     if (!engine.autoplayActive || engine.current == null) return;
@@ -2800,6 +4761,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     }
     if (engine.starvedAtEnd) {
       await _maybeRefill(force: true);
+      if (entryToken != _playGen) return;
       if (engine.effectiveQueue.isNotEmpty &&
           _player.processingState == ProcessingState.completed) {
         await _advanceIntoContinuation();
@@ -2814,6 +4776,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   Future<void> _advanceIntoContinuation() async {
     if (_advancingFromCompleted) return;
     _advancingFromCompleted = true;
+    final entryToken = _playGen;
     final beforeKey = engine.current?.key;
     final nextKey = engine.effectiveQueue.isNotEmpty
         ? engine.effectiveQueue.first.key
@@ -2829,8 +4792,10 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       // agar seekToNext di bawah punya tujuan — jendela satu trek akan
       // memaksa jatuh ke jumpTo pada setiap akhir alami.
       if (!await _rebuildTail(gen: _playGen)) return;
+      if (entryToken != _playGen) return;
       if (_player.hasNext) {
         await _player.seekToNext();
+        if (entryToken != _playGen) return;
         await _player.play();
       } else if (engine.effectiveQueue.isNotEmpty) {
         await jumpTo(engine.effectiveQueue.first.key);
@@ -2842,10 +4807,11 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     } finally {
       _advancingFromCompleted = false;
     }
+    if (entryToken != _playGen) return;
     // Verifikasi perpindahan (cacat vonis perangkat Tahap 3, lihat
     // _verifyAdvance): upaya maju di atas terbukti bisa hilang balapan.
     if (beforeKey != null && nextKey != null && nextKey != beforeKey) {
-      _verifyAdvance(beforeKey, nextKey, 'lanjut-otomatis');
+      _verifyAdvance(beforeKey, nextKey, 'lanjut-otomatis', gen: entryToken);
     }
   }
 
@@ -2866,7 +4832,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   /// atau completed), eskalasi ke jumpTo menuju target yang sama.
   /// Jeda pengguna yang disengaja (tak berbunyi & tak completed) tidak
   /// pernah dioverride.
-  void _verifyAdvance(TrackKey fromKey, TrackKey toKey, String what) {
+  void _verifyAdvance(TrackKey fromKey, TrackKey toKey, String what, {int? gen}) {
     // Ronde 8092 (F3): target DAPAT DIGANTI — setiap panggilan
     // memperbarui target verifikasi ke lompatan TERAKHIR dan timer
     // di-reset, sehingga verifikasi jatuh 1,5 dtk sesudah upaya
@@ -2876,6 +4842,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     // Ronde 8092 D1 (R6): catat juga posisi pemain saat lompatan
     // dilakukan — pemeriksaan nanti membedakan "kunci berpindah"
     // dari "trek tujuan benar-benar termuat".
+    final armedGen = gen ?? _playGen;
     _verifyTarget.update(
       from: fromKey.toString(),
       to: toKey.toString(),
@@ -2885,6 +4852,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     );
     _verifyFromTrackKey = fromKey;
     _verifyToTrackKey = toKey;
+    _verifyGen = armedGen;
     _armAdvanceVerifyTimer(AdvanceVerifyTarget.delay, loadRecheck: false);
   }
 
@@ -2897,11 +4865,20 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       final what = _verifyTarget.what;
       final fromKey = _verifyFromTrackKey;
       final toKey = _verifyToTrackKey;
+      final armedGen = _verifyGen;
       final positionAtJumpMs = _verifyTarget.positionAtJumpMs ?? 0;
       if (!loadRecheck) {
         _verifyTarget.clear();
         _verifyFromTrackKey = null;
         _verifyToTrackKey = null;
+        _verifyGen = null;
+      }
+      if (armedGen != null && armedGen != _playGen) {
+        _verifyTarget.clear();
+        _verifyFromTrackKey = null;
+        _verifyToTrackKey = null;
+        _verifyGen = null;
+        return;
       }
       if (fromKey == null || toKey == null || what == null) return;
       // Ronde 8087 (keputusan 7): verifikasi membaca PEMAIN, bukan hanya
@@ -2996,6 +4973,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
           _verifyTarget.clear();
           _verifyFromTrackKey = null;
           _verifyToTrackKey = null;
+          _verifyGen = null;
           Observability.instance.log(
             'eskalasi-lompat',
             '$what: kunci sudah di tujuan tetapi tanpa-kemajuan-muat pada pemeriksaan kedua — lompat paksa ke sambungan',
@@ -3010,6 +4988,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
           _verifyTarget.clear();
           _verifyFromTrackKey = null;
           _verifyToTrackKey = null;
+          _verifyGen = null;
         }
         return; // sudah berpindah (versi pemain) + muat terbukti maju
       }
@@ -3017,6 +4996,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         _verifyTarget.clear();
         _verifyFromTrackKey = null;
         _verifyToTrackKey = null;
+        _verifyGen = null;
       }
       Observability.instance.log(
         'eskalasi-lompat',
@@ -3037,7 +5017,9 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
 
   Future<void> _extendSourceToQueue({int? gen}) async {
     if (_xfMode) return; // jalur crossfade tidak memakai sumber gabungan
-    if (_source == null || _sourceTracks.isEmpty) return;
+    final src = _source;
+    if (src == null || _sourceTracks.isEmpty) return;
+    final entryGen = gen ?? _playGen;
     final full = engine.fullQueue;
     // Ujung jendela lewat kunci (lihat _onIndexChanged) — bukan _windowStart.
     final lastIdx = engine.fullIndexOf(_sourceTracks.last.key);
@@ -3046,18 +5028,49 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     if (loadedEnd < full.length && full.length - loadedEnd <= 60) {
       final more = full.sublist(loadedEnd);
       for (final t in more) {
-        // Ronde 8092 (F2): perluasan berhenti bila generasi yang
-        // melahirkannya sudah kalah — situs tanpa gen berperilaku
-        // seperti sebelumnya (parameter opsional).
-        if (gen != null && gen != _playGen) {
+        final mutBefore = _tailMutVersion;
+        if (_xfMode ||
+            !identical(_source, src) ||
+            entryGen != _playGen ||
+            (gen != null && gen != _playGen)) {
           Observability.instance.log(
             'muat-dibatalkan-generasi',
-            'perluasan jendela dihentikan — generasi $gen kalah oleh $_playGen',
+            'perluasan jendela dihentikan — generasi ${gen ?? entryGen} kalah oleh $_playGen',
           );
           return;
         }
         try {
-          await _source!.add(await _childFor(t));
+          final child = await _childFor(
+            t,
+            stillWanted: () =>
+                !_xfMode &&
+                identical(_source, src) &&
+                entryGen == _playGen &&
+                _tailMutVersion == mutBefore,
+          );
+          if (_xfMode ||
+              !identical(_source, src) ||
+              entryGen != _playGen ||
+              (gen != null && gen != _playGen) ||
+              _surgicalApplying) {
+            return;
+          }
+          final lastIdxNow = _sourceTracks.isEmpty
+              ? -1
+              : engine.fullIndexOf(_sourceTracks.last.key);
+          final fullNow = engine.fullQueue;
+          if (_tailMutVersion != mutBefore ||
+              lastIdxNow < 0 ||
+              lastIdxNow + 1 >= fullNow.length ||
+              fullNow[lastIdxNow + 1].key != t.key ||
+              (_sourceTracks.any((x) => x.key == t.key) &&
+                  fullNow.where((x) => x.key == t.key).length == 1)) {
+            return;
+          }
+          await src.add(child);
+          if (_xfMode || !identical(_source, src) || entryGen != _playGen) {
+            return;
+          }
           _sourceTracks.add(t);
         } catch (_) {
           break;
@@ -3090,14 +5103,18 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
 
   /// Batalkan preload/ramp yang berjalan (kepala antrean berubah / perintah manual).
   void _xfCancelPreload() {
+    final wasRamping = _xfRamping;
     _xfRampTimer?.cancel();
     _xfRampTimer = null;
     _xfRamping = false;
+    _xfRampIncomingKey = null;
+    _xfRampGen = null;
     if (_xfPreloaded != null) {
       _idlePlayer.pause();
       _xfPreloaded = null;
       _xfPreloadDegraded = false;
     }
+    if (wasRamping) unawaited(_applyVolume());
   }
 
   /// Hentikan pemain diam sepenuhnya (perintah manual membatalkan urutan crossfade).
@@ -3108,6 +5125,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     } catch (_) {
       /* pemain diam memang boleh kosong */
     }
+    _playerOwners.remove(_idlePlayer);
   }
 
   /// Memutar satu trek di pemain aktif (jalur crossfade): sumber tunggal,
@@ -3128,57 +5146,107 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     Track t, {
     Duration initialPosition = Duration.zero,
     int? gen,
+    bool honorDoor = true,
   }) async {
-    bool superseded() => gen != null && gen != _playGen;
+    // Ronde Bedah Sesi + Change 4: pemain + generasi DISEMATKAN
+    // di pintu masuk sebelum gerbang pintu maupun await pertama.
+    final player = _activePlayer;
+    final pinnedGen = _playGen;
+    bool superseded() =>
+        (gen != null && gen != _playGen) ||
+        pinnedGen != _playGen ||
+        player != _activePlayer;
+    if (superseded()) return;
+    final effectiveHonorDoor = honorDoor && gen == null;
+    if (_shouldCutLadderAtDoor(t,
+        honorDoor: effectiveHonorDoor, via: 'crossfade')) {
+      final capAgeSec =
+          DateTime.now().difference(_lastNetworkRejectAt!).inSeconds;
+      Observability.instance.log(
+        'tangga-dipotong-di-pintu',
+        '"${t.title}" jalur=crossfade (umur cap $capAgeSec dtk)',
+      );
+      unawaited(
+        _onPlayerError(
+          _AttributedError(
+            StateError('tangga dipotong di pintu — vonis suspect segar'),
+            trackKey: t.key.toString(),
+            gen: pinnedGen,
+            isDoorCut: true,
+            userCommand: gen != null,
+          ),
+        ),
+      );
+      return;
+    }
+    // Ronde 8104 (X1): jendela pemasangan dibuka — detektor ulang
+    // ditahan selama resolusi + pemasangan (lihat [_xfInstallSince]).
+    _xfInstallSince = DateTime.now();
+    _xfInstallGen = pinnedGen;
+    try {
     await _xfResetPlayers();
+    if (superseded()) return;
     _xfPreloadFailedKey = null;
+    // Ronde 8105 (B-P1): anggaran coba-ulang ikut dibersihkan — trek
+    // ini kini diputar, kegagalan preload-nya sudah lewat.
+    _xfPreloadFailedAt = null;
+    _xfPreloadRetryCount = 0;
     await _gainFor(t);
-    // Ronde 8059 (keputusan pemilik 2026-11-13 — perubahan semantik
-    // ADR-002): bangun + pasang kini MENAIKI TANGGA MUAT, persis jalur
-    // gapless (_buildSource). Sebelumnya jalur crossfade memasang
-    // sumber dari SATU anak (pemenang lengket) tanpa cadangan tingkat
-    // pemain: saat resolusi DIRECT segar berhasil tetapi ambil byte
-    // pemain ditolak 403 (badai jendela terbukti 2026-11-11), trek
-    // masuk gugur tanpa jalur lain dan mode ini senyap total, sedang
-    // gapless bertahan lewat tangga + proxy + muxed. Kini anak yang
-    // gugur saat setAudioSource dicatat ('crossfade-tangga-gagal')
-    // lalu tangga maju; trek yang diselamatkan anak cadangan mulai
-    // sebagai potong biasa (situs ini memang tanpa ramp — ramp hanya
-    // dari preload sehat, lihat _xfPreload). Galat kelas BATAL
-    // (_Superseded/DirectSuperseded) menghentikan panjat seketika:
-    // hasil cadangan dari niat yang sudah tergantikan TIDAK boleh
-    // menghidupkan trek lama. Galat anak terakhir tetap dilempar ke
-    // pemanggil, sama seperti kontrak satu-anak sebelumnya.
+    if (superseded()) return;
+    Map<TrackKey, StreamInfo?>? winningRecords;
+    int? winningServingEpoch;
     try {
       await _ladder.run(
         attempt: (rung) async {
+          if (superseded()) throw const _Superseded();
+          if (t.key == engine.current?.key) {
+            final ap = _activePlayer;
+            _attemptClock.start(
+              t.key.toString(),
+              DateTime.now(),
+              positionMs: ap.position.inMilliseconds,
+              bufferedPositionMs: ap.bufferedPosition.inMilliseconds,
+            );
+          }
+          final records = <TrackKey, StreamInfo?>{};
+          winningRecords = records;
+          winningServingEpoch = _formatBook.servingEpoch;
           final child = await _ladder.childFor(
             t,
             rung,
             strict: true,
-            stillWanted: gen == null ? null : () => gen == _playGen,
+            stillWanted: () => !superseded(),
+            onChildFormat: (info) => records[t.key] = info,
           );
           if (superseded()) throw const _Superseded(); // titik komit generasi
-          _sourceBuiltThisProcess = true;
-          await _activePlayer.setAudioSource(
+          _playerOwners[player] = (trackKey: t.key.toString(), gen: pinnedGen);
+          await player.setAudioSource(
             child,
             initialPosition: initialPosition,
           );
+          _sourceBuiltThisProcess = true;
         },
-        isAbortError: (e) => e is _Superseded || e is DirectSuperseded,
+        isAbortError: isLadderAbortError,
         onRungFailed: (rung, e, st) {
-          // Anak tangga yang gugur karena disela muat lain bukan kegagalan.
-          if (isInterruptionError(e)) return;
-          // Paritas Tahap 3 dengan _buildSource: kegagalan anak ADAPTIF
-          // di dalam tangga tidak mencapai _onPlayerError — laporkan
-          // penolakan DIRECT agar sesi minter disegarkan.
+          if (shouldSkipRungFailureCap(
+            isInterruption: isInterruptionError(e),
+            isAbort: e is _Superseded || e is DirectSuperseded,
+            superseded: superseded(),
+            trackMatchesCurrent: t.key == engine.current?.key,
+          )) {
+            return;
+          }
+          // Ronde Bedah Sesi: anak tangga gugur = cap
+          // kegagalan jaringan untuk fail-fast loading.
+          _noteNetworkCap();
+          _attemptClock.event(DateTime.now());
           if (rung == LoadLadder.rungAdaptiveUri &&
               _resolvedDirect[t.key] == true) {
-            directRejectedHook?.call(t);
+            _noteDirectRejected(t);
           }
           Observability.instance.log(
             'crossfade-tangga-gagal',
-            'anak ${rung + 1}/${LoadLadder.rungCount} (${LoadLadder.rungLabel(rung)}) untuk "${t.title}": ${describeError(e, st)}',
+            'anak ${rung + 1}/${LoadLadder.rungCount} (${LoadLadder.rungLabel(rung)}) untuk "${t.title}": ${_ladderFailureDetail(e, st)}',
           );
         },
       );
@@ -3186,21 +5254,53 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       return; // dibuang dari antrean resolusi: sudah dikalahkan
     } on _Superseded {
       return; // dikalahkan sebelum menyentuh pemutar: senyap, bukan galat
+    } catch (e) {
+      if (isInterruptionError(e)) return;
+      rethrow;
     }
-    // Ronde 8092 D2 (R7d): titik komit jalur crossfade — sumber baru
-    // terpasang untuk kunci berbeda me-reset penghitung (paritas
-    // _buildSource); coba-ulang pemulihan kunci yang sama tidak.
+    // Ronde 8097: komit laporan format percobaan pemenang tangga.
+    final wonXf = winningRecords;
+    if (wonXf != null) {
+      _commitAttemptFormats(wonXf, 'tangga',
+          servingEpochAtStart: winningServingEpoch);
+    }
+    if (superseded()) return;
     _resetFailuresOnCommittedKey(t.key.toString());
-    await _activePlayer.setLoopMode(
+    await player.setLoopMode(
       engine.repeat == RepeatMode.one ? LoopMode.one : LoopMode.off,
     );
     await _applyVolume();
     if (superseded()) return; // ketukan lebih baru tiba saat memasang
-    await _activePlayer.play();
+    unawaited(
+      _activePlayer.play().catchError((Object e, StackTrace st) {
+        if (isInterruptionError(e)) return;
+        Observability.instance.log('putar-gagal', describeError(e, st));
+      }),
+    );
+    // Ronde 8103 (C2): trek ini yang berbunyi di jalur crossfade —
+    // nilai ulang suara Visualizer-normalisasi untuk provider-nya.
+    _refreshNormalizationVisWant();
     _trackStartedAt = DateTime.now();
+    _trackStartedKey = t.key;
     _lastPosition = initialPosition;
     _sourceBuiltThisProcess = true;
+    // Ronde 8104 (X1): sumber baru terpasang & berbunyi — jendela
+    // pemasangan ditutup; sampel pemain kini sungguh milik trek ini.
+    _xfInstallSince = null;
+    _xfInstallGen = null;
+    final dNow = _activePlayer.duration;
+    if (dNow != null) _attributeDuration(dNow);
     _ensureXfMonitor();
+    // Ronde C4: titik masuk pemain pendatang jalur crossfade
+    // (_xfPlayCurrent) — rencana potong + kepala trek ini.
+    unawaited(_silenceOnTrackStarted(t));
+    unawaited(_autoEqOnTrackStarted(t));
+    } finally {
+      if (_xfInstallGen == pinnedGen) {
+        _xfInstallSince = null;
+        _xfInstallGen = null;
+      }
+    }
   }
 
   /// Satu detak monitor (200 ms): preload trek berikutnya lebih awal, lalu
@@ -3209,8 +5309,11 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     if (!_xfMode || engine.current == null) return;
     final active = _activePlayer;
     if (!active.playing || _xfRamping) return;
-    final dur = active.duration;
-    if (dur == null || dur == Duration.zero) return;
+    final durRaw = active.duration;
+    if (durRaw == null || durRaw == Duration.zero) return;
+    // Ronde C4: monitor crossfade memakai AKHIR EFEKTIF (awal ekor
+    // potong trek berjalan) sebagai dasar hitung sisa ramp.
+    final dur = _silenceEffectiveDuration(durRaw);
     final remaining = dur - active.position;
     // Kepala antrean berubah → preload lama batal (lagu itu tak lagi berikutnya).
     if (_xfPreloaded != null) {
@@ -3227,9 +5330,37 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     if (_xfPreloaded == null) {
       // Preload 10 detik LEBIH AWAL dari jendela ramp: resolusi + buffering
       // butuh waktu; preload yang baru dimulai di batas ramp pasti telat.
-      if (remaining.inMilliseconds <= rampMs + 10000 &&
-          _xfPreloadFailedKey != head.key) {
-        unawaited(_xfPreload(head));
+      if (_xfPreloadFailedKey != head.key) {
+        if (remaining.inMilliseconds <= rampMs + 10000) {
+          unawaited(_xfPreload(head));
+        }
+      } else {
+        // Ronde 8105 (B-P1): preload kepala ini PERNAH gagal — coba
+        // lagi terjadwal (bukan sekali-seumur-hidup): badai 403
+        // transien sembuh dengan jeda, dan batas tanpa preload =
+        // panjat tangga penuh dalam keheningan (bangku 8105 §2: 25 dtk).
+        // Anggaran & syarat di [preloadRetryDue] (maks 3/kepala,
+        // ≥4 dtk sejak gagal, sisa ≥ ramp+2 dtk).
+        final now = DateTime.now();
+        if (preloadRetryDue(
+          failedKey: _xfPreloadFailedKey,
+          headKey: head.key,
+          retryCount: _xfPreloadRetryCount,
+          msSinceFailure: _xfPreloadFailedAt == null
+              ? null
+              : now.difference(_xfPreloadFailedAt!).inMilliseconds,
+          remainingMs: remaining.inMilliseconds,
+          rampMs: rampMs,
+        )) {
+          _xfPreloadFailedKey = null;
+          _xfPreloadRetryCount++;
+          Observability.instance.log(
+            'crossfade-preload-coba-lagi',
+            '"${head.title}": coba-ulang preload ke-$_xfPreloadRetryCount '
+                '(sisa ${remaining.inMilliseconds} mdtk)',
+          );
+          unawaited(_xfPreload(head));
+        }
       }
       return;
     }
@@ -3238,50 +5369,90 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     // _xfAdvanceAfterEnd → _xfPlayCurrent saat trek berjalan berakhir.
     if (remaining.inMilliseconds <= rampMs && !_xfPreloadDegraded) {
       _xfStartRamp();
+      // Paket C Butir 3: ramp yang sungguh dimulai dari sisa berbasis
+      // AKHIR EFEKTIF (dur < durRaw) berarti ekor trek berjalan
+      // terpotong oleh transisi ini — terbitkan baris potong-hening
+      // ekornya (format persis jalur gapless), sekali per instans.
+      // Emisi hanya di titik komitmen ini: sesudah _xfStartRamp
+      // terbukti berjalan (_xfRamping), bukan setiap detak, bukan
+      // untuk preload terdegradasi (cabang ini sudah mengecualikannya),
+      // bukan mode repeat-one (sudah kembali di atas). Klaim di mesin
+      // yang memutuskan sekali-per-instans + sahnya ekor; kegagalan
+      // klaim (null) tidak mengubah putar sama sekali.
+      if (_xfRamping && dur < durRaw) {
+        final tailLog =
+            _silenceEngine.claimCrossfadeTailLog(durRaw.inMilliseconds);
+        if (tailLog != null) {
+          Observability.instance.log('potong-hening', tailLog);
+        }
+      }
     }
   }
 
   Future<void> _xfPreload(Track next) async {
     if (_xfPreloaded != null || _xfRamping) return;
     if (_xfPreloadInFlightKey != null) return; // satu preload pada satu waktu
+    final entryToken = _playGen;
     _xfPreloadInFlightKey = next.key;
     try {
       await _gainFor(next);
-      // Ronde 8059 (perubahan semantik ADR-002): preload kini MENAIKI
-      // TANGGA seperti _xfPlayCurrent & jalur gapless — sebelumnya satu
-      // anak saja, dan kegagalan tingkat pemainnya mematikan trek ini
-      // dari crossfade (kunci gagal lengket, tanpa jalur lain). Anak
-      // pertama yang dicoba = pemenang lengket saat preload mulai;
-      // kemenangan anak LAIN berarti sumber langsung trek ini ditolak
-      // pemain → transisinya terdegradasi (potong biasa, tanpa ramp).
+      if (entryToken != _playGen || _xfHead?.key != next.key) return;
       final firstRung = _ladder.stickyRung;
       var wonRung = firstRung;
+      Map<TrackKey, StreamInfo?>? winningRecords;
+      int? winningServingEpoch;
       await _ladder.run(
         attempt: (rung) async {
-          final child = await _ladder.childFor(next, rung, strict: true);
-          // Kepala antrean bisa berubah selama resolusi — batalkan
-          // panjat untuk kepala basi (kelas BATAL, bukan kegagalan).
-          if (_xfHead?.key != next.key) throw const _Superseded();
+          if (entryToken != _playGen || _xfHead?.key != next.key) {
+            throw const _Superseded();
+          }
+          final records = <TrackKey, StreamInfo?>{};
+          winningRecords = records;
+          winningServingEpoch = _formatBook.servingEpoch;
+          final child = await _ladder.childFor(
+            next,
+            rung,
+            strict: true,
+            stillWanted: () =>
+                entryToken == _playGen && _xfHead?.key == next.key,
+            onChildFormat: (info) => records[next.key] = info,
+          );
+          if (entryToken != _playGen || _xfHead?.key != next.key) {
+            throw const _Superseded();
+          }
+          _playerOwners[_idlePlayer] = (
+            trackKey: next.key.toString(),
+            gen: entryToken,
+          );
           await _idlePlayer.setAudioSource(child);
           wonRung = rung;
         },
-        isAbortError: (e) => e is _Superseded || e is DirectSuperseded,
+        isAbortError: isLadderAbortError,
         onRungFailed: (rung, e, st) {
-          if (isInterruptionError(e)) return;
+          if (isInterruptionError(e) ||
+              e is _Superseded ||
+              e is DirectSuperseded ||
+              entryToken != _playGen ||
+              _xfHead?.key != next.key) {
+            return;
+          }
           Observability.instance.log(
             'crossfade-preload-tangga-gagal',
-            'anak ${rung + 1}/${LoadLadder.rungCount} (${LoadLadder.rungLabel(rung)}) untuk "${next.title}": ${describeError(e, st)}',
+            'anak ${rung + 1}/${LoadLadder.rungCount} (${LoadLadder.rungLabel(rung)}) untuk "${next.title}": ${_ladderFailureDetail(e, st)}',
           );
         },
       );
-      // Kepala antrean bisa berubah selama resolusi — verifikasi ulang.
-      if (_xfHead?.key != next.key) return;
+      if (entryToken != _playGen || _xfHead?.key != next.key) return;
+      final wonPreload = winningRecords;
+      if (wonPreload != null) {
+        _commitAttemptFormats(wonPreload, 'preload',
+            servingEpochAtStart: winningServingEpoch,
+            replacesSoundingChild: false);
+      }
       await _idlePlayer.setVolume(0);
+      if (entryToken != _playGen || _xfHead?.key != next.key) return;
       _xfPreloaded = next;
-      // Ronde 8093: kemenangan masa percobaan (pemenang lengket pulih ke
-      // anak adaptif di dalam run preload ini) BUKAN degradasi — anak
-      // yang menang adalah anak terbaik; menandainya degradasi akan
-      // menulis log yang berbohong dan membuang ramp yang sehat.
+      unawaited(_autoEqOnTrackStarted(next, idleOnly: true));
       _xfPreloadDegraded =
           wonRung != firstRung && !_ladder.lastRunRecoveredToAdaptive;
       if (_xfPreloadDegraded) {
@@ -3291,14 +5462,14 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         );
       }
     } on _Superseded {
-      // Kepala berubah di tengah panjat: bukan kegagalan — jangan kunci
-      // trek ini sebagai preload gagal.
       return;
     } on DirectSuperseded {
       return;
     } catch (e) {
-      // Ketiga anak gugur (galat anak terakhir dari tangga).
+      if (isInterruptionError(e)) return;
+      if (_xfPreloadFailedKey != next.key) _xfPreloadRetryCount = 0;
       _xfPreloadFailedKey = next.key;
+      _xfPreloadFailedAt = DateTime.now();
       Observability.instance.log(
         'crossfade-preload-gagal',
         '"${next.title}": $e',
@@ -3325,6 +5496,8 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     final incoming = _idlePlayer;
     _xfRamping = true;
     _xfRampStart = DateTime.now();
+    _xfRampIncomingKey = next.key;
+    _xfRampGen = _playGen;
     incoming.setVolume(0);
     incoming.play();
     Observability.instance.log(
@@ -3350,22 +5523,76 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     });
   }
 
+  /// Ronde 8106: siarkan ulang keadaan dari pemain aktif BARU
+  /// sesudah penanda aktif dibalik di jalur komit crossfade.
+  ///
+  /// DIBUAT UNTUK: tombol putar/jeda (Player + mini-player)
+  /// membaca playbackState handler — keadaan terbit harus
+  /// selalu milik pemain yang sungguh berbunyi. LOGIKA:
+  /// play milik pemain masuk terbuang pendengar peristiwa
+  /// (saat itu ia masih pemain diam), pause milik pemain
+  /// keluar disiarkan (saat itu ia masih aktif), lalu
+  /// penanda dibalik tanpa peristiwa baru; pemain masuk
+  /// yang sumbernya sudah terbuffer penuh bisa lama tak
+  /// mengeluarkan peristiwa susulan, jadi siaran jeda itu
+  /// menetap (temuan HP atas 8105; tertangkap di bangku
+  /// 8106 §2.5: state terbit PAUSED ≥2,3 dtk di komit
+  /// ramp sementara trek masuk berbunyi). Siaran ulang
+  /// dari potret pemain aktif baru — pola yang sama
+  /// dengan setNotificationLiked — menutup balapan itu
+  /// secara deterministik. HASIL: sesudah tiap komit,
+  /// keadaan terbit = keadaan pemain aktif sebenarnya.
+  void _xfRebroadcastAfterFlip() {
+    final p = _activePlayer;
+    playbackState.add(_transformState(p.playbackEvent, p));
+    Observability.instance.log(
+      'transisi-siar-ulang',
+      'pemain aktif baru: playing=${p.playing} '
+          'proses=${p.processingState.name}',
+    );
+  }
+
   Future<void> _xfFinishRamp() async {
     _xfRampTimer?.cancel();
     _xfRampTimer = null;
     final next = _xfPreloaded;
     if (next == null) {
       _xfRamping = false;
+      _xfRampIncomingKey = null;
+      _xfRampGen = null;
       return;
     }
-    // Kepala antrean berubah di tengah ramp → batalkan tukar (jangan tukar sesi).
-    if (_xfHead?.key != next.key) {
-      await _idlePlayer.pause();
+    // Penjaga terpadu komit ramp: kepala berubah,
+    // RepeatMode.one, generasi berganti, kunci masuk salah, atau pemain masuk
+    // mati — batalkan ramp, nolkan pemain masuk, dan pulihkan volume keluar.
+    final incoming0 = _idlePlayer;
+    final headChanged = _xfHead?.key != next.key;
+    final repeatOne = engine.repeat == RepeatMode.one;
+    final genStale = _xfRampGen != null && _xfRampGen != _playGen;
+    final keyStale =
+        _xfRampIncomingKey != null && _xfRampIncomingKey != next.key;
+    final incomingDead =
+        incoming0.processingState == ProcessingState.idle &&
+        !incoming0.playing;
+    if (headChanged || repeatOne || genStale || keyStale || incomingDead) {
+      final outgoing0 = _activePlayer;
+      await incoming0.pause();
+      await incoming0.setVolume(0);
       _xfPreloaded = null;
       _xfPreloadDegraded = false;
       _xfRamping = false;
+      _xfRampIncomingKey = null;
+      _xfRampGen = null;
+      await outgoing0.setVolume(_volumeFor(engine.current));
+      Observability.instance.log(
+        'crossfade-komit-dibatalkan',
+        '"${next.title}": ${headChanged ? 'kepala antrean berubah di tengah ramp' : repeatOne ? 'mode ulang-satu aktif di tengah ramp' : genStale ? 'generasi perintah sudah berganti sejak ramp mulai' : keyStale ? 'kunci masuk bukan lagi yang dipasang ramp ini' : 'pemain masuk mati selama ramp (idle, tidak berbunyi)'} — ramp dibatalkan, trek keluar lanjut',
+      );
       return;
     }
+    final rampGen = _xfRampGen;
+    _xfRampIncomingKey = null;
+    _xfRampGen = null;
     final prev = engine.current;
     final outgoing = _activePlayer;
     final incoming = _idlePlayer;
@@ -3373,7 +5600,21 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       _masterVolume * _sleepFade * _drivingVolume * _gainFactor(next),
     );
     await outgoing.pause();
+    if (rampGen != null && rampGen != _playGen) {
+      await incoming.pause();
+      await incoming.setVolume(0);
+      await outgoing.setVolume(_volumeFor(engine.current));
+      _xfPreloaded = null;
+      _xfPreloadDegraded = false;
+      _xfRamping = false;
+      return;
+    }
     _xfActiveB = !_xfActiveB;
+    _playerOwners[_activePlayer] = (
+      trackKey: next.key.toString(),
+      gen: _playGen,
+    );
+    _xfRebroadcastAfterFlip();
     _xfPreloaded = null;
     _xfPreloadDegraded = false;
     _xfRamping = false;
@@ -3386,47 +5627,178 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       );
       return;
     }
+    _tailMutVersion++;
+    // Ronde 8100: instans preload kini sungguh berbunyi —
+    // promosikan catatan tertundanya (bila ada).
+    _promotePendingFor(next.key);
     // Ronde 8087 (keputusan 8iii): pertukaran ramp berhasil.
     _logAkhirAlami(prev?.key, next.key, 'crossfade');
     mediaItem.add(_toMediaItem(next));
-    _trackStartedAt = DateTime.now();
+    _stampTrackStarted(next.key);
     _lastPosition = Duration.zero;
     _consecutiveFailures = 0;
+    _lastCommittedSourceKey = next.key.toString();
+    _lastCommittedTrack = next;
+    _urlAttempts.remove(next.key.toString());
     _emitQueue();
+    // Ronde 8103 (C2): trek masuk kini yang berbunyi — suara
+    // Visualizer-normalisasi dinilai ulang untuk provider-nya
+    // (gainnya sendiri sudah diterapkan ramp dari _gainFactor(next)
+    // yang disinkronkan corong komit selama preload).
+    _refreshNormalizationVisWant();
+    // Ronde C4: tukar ramp selesai — trek pendatang kini berjalan;
+    // rencana potong + kepala (posisi ramp masih bisa di dalam
+    // kepala untuk kepala yang panjang).
+    unawaited(_silenceOnTrackStarted(next));
+    unawaited(_autoEqOnTrackStarted(next));
     unawaited(_maybeRefill());
     if (pendingTransitionMode == 'gapless') {
       await _enterGaplessFromCurrent();
     }
   }
 
+  /// Tukar ke preload yang SUDAH TERPASANG sebagai potong biasa
+  /// (Ronde 8105, B-P2).
+  ///
+  /// Bukti bangku 8105 §2: preload terdegradasi yang sudah terpasang
+  /// DIBUANG di batas oleh _xfResetPlayers di dalam _xfPlayCurrent,
+  /// lalu panjat tangga penuh diulang dalam keheningan — padahal
+  /// sumbernya sudah siap di pemain diam. Tukar ini memindahkan
+  /// pemain diam (yang memegang sumber) menjadi pemain aktif TANPA
+  /// memasang ulang: volume penuh, putar, jeda pemain lama, balik
+  /// penanda aktif, bersihkan preload. Ramp tetap TIDAK untuk preload
+  /// terdegradasi (aturan lama — potong biasa memang jalurnya);
+  /// preload sehat yang belum sempat ramp pun memakai potong ini
+  /// bila batas sudah tiba (ramp yang telat lebih buruk dari potong
+  /// tepat waktu). Pembukuan akhir meniru _xfFinishRamp — bedanya,
+  /// _closeTrackEvent / takeNextForCrossfade / _logAkhirAlami /
+  /// mediaItem / _emitQueue SUDAH dilakukan pemanggil di
+  /// _xfAdvanceAfterEnd, jadi tidak diulang di sini.
+  Future<void> _xfSwapToPreloaded(Track next) async {
+    final entryToken = _playGen;
+    if (entryToken != _playGen || engine.current?.key != next.key) {
+      Observability.instance.log(
+        'crossfade-komit-dibatalkan',
+        '"${next.title}": kunci berjalan (${engine.current?.key}) bukan lagi kunci tukar ini — tukar dibatalkan',
+      );
+      return;
+    }
+    final incoming = _idlePlayer;
+    final outgoing = _activePlayer;
+    await incoming.setVolume(
+      _masterVolume * _sleepFade * _drivingVolume * _gainFactor(next),
+    );
+    if (entryToken != _playGen || engine.current?.key != next.key) return;
+    await incoming.play();
+    await outgoing.pause();
+    _xfActiveB = !_xfActiveB;
+    _playerOwners[_activePlayer] = (
+      trackKey: next.key.toString(),
+      gen: _playGen,
+    );
+    _xfRebroadcastAfterFlip();
+    final wasDegraded = _xfPreloadDegraded;
+    _xfPreloaded = null;
+    _xfPreloadDegraded = false;
+    _promotePendingFor(next.key);
+    _stampTrackStarted(next.key);
+    _lastPosition = Duration.zero;
+    _consecutiveFailures = 0;
+    _lastCommittedSourceKey = next.key.toString();
+    _lastCommittedTrack = next;
+    _urlAttempts.remove(next.key.toString());
+    Observability.instance.log(
+      'crossfade-tukar-preload',
+      '"${next.title}": preload terpasang dipakai sebagai potong biasa'
+          '${wasDegraded ? ' (terdegradasi — ramp tetap tidak)' : ''}',
+    );
+    _refreshNormalizationVisWant();
+    // Ronde C4: tukar-preload selesai — rencana potong + kepala
+    // untuk trek pendatang.
+    unawaited(_silenceOnTrackStarted(next));
+    unawaited(_autoEqOnTrackStarted(next));
+    unawaited(_maybeRefill());
+    if (pendingTransitionMode == 'gapless') {
+      await _enterGaplessFromCurrent();
+    }
+  }
+
+  /// Pakai preload terpasang bila ada untuk trek ini, atau putar lewat
+  /// tangga penuh seperti biasa (Ronde 8105, B-P2).
+  Future<void> _xfUsePreloadedOrPlay(Track next) async {
+    if (_xfPreloaded != null && _xfPreloaded!.key == next.key) {
+      await _xfSwapToPreloaded(next);
+    } else {
+      await _xfPlayCurrent(next);
+    }
+  }
+
   /// Cadangan akhir trek di jalur crossfade (preload gagal / antrean kosong
   /// saat akhir): lanjut segera tanpa ramp, atau isi ulang dulu bila autoplay.
   Future<void> _xfAdvanceAfterEnd() async {
+    // Ronde 8104 (X1): ramp yang sedang berjalan MEMILIKI transisi ini.
+    // Peristiwa completed pemain lama yang tiba di jendela ramp/flip
+    // tidak boleh menjalankan jalur cadangan — pemasangan ulang trek
+    // masuk oleh _xfPlayCurrent membunuh intro yang sedang berbunyi
+    // (kejeda + intro mengulang dari 0, laporan pemilik; bukti log
+    // semalam 847–851 dan maju-tiga-kali 1682–1688). _xfFinishRamp
+    // menyelesaikan pertukarannya sendiri; completed berikutnya
+    // (ramp sudah usai) diproses normal. Log ini membuat balapan
+    // yang dulu senyap menjadi terhitung di build perbaikan.
+    if (_xfRamping) {
+      Observability.instance.log(
+        'crossfade-ramp-memiliki-transisi',
+        'completed pemain lama diabaikan: ramp aktif menuju '
+            '"${_xfPreloaded?.title ?? '?'}"',
+      );
+      return;
+    }
     if (engine.repeat == RepeatMode.one) return;
+    final entryGen = _playGen;
+    final sid = engine.sessionId;
     final prev = engine.current;
     if (engine.effectiveQueue.isNotEmpty) {
       if (prev != null) _closeTrackEvent(prev, completed: true);
       final next = engine.takeNextForCrossfade();
       if (next != null) {
+        _tailMutVersion++;
         // Ronde 8087 (keputusan 8iii): benar-benar maju di jalur akhir.
         _logAkhirAlami(prev?.key, next.key, 'crossfade');
         mediaItem.add(_toMediaItem(next));
         _emitQueue();
-        await _xfPlayCurrent(next);
+        // Ronde 8105 (B-P2): preload terpasang dipakai, bukan dibuang.
+        await _xfUsePreloadedOrPlay(next);
       }
       return;
     }
     if (engine.autoplayActive && engine.starvedAtEnd) {
       await _maybeRefill(force: true);
+      if (shouldAbortAfterRefill(
+        xfMode: _xfMode,
+        entryGen: entryGen,
+        currentGen: _playGen,
+        entrySessionId: sid,
+        currentSessionId: engine.sessionId,
+        entryKey: prev?.key,
+        currentKey: engine.current?.key,
+        repeat: engine.repeat,
+        ramping: _xfRamping,
+        stillCompleted:
+            _activePlayer.processingState == ProcessingState.completed,
+      )) {
+        return;
+      }
       if (engine.effectiveQueue.isNotEmpty) {
         if (prev != null) _closeTrackEvent(prev, completed: true);
         final next = engine.takeNextForCrossfade();
         if (next != null) {
+          _tailMutVersion++;
           // Ronde 8087 (keputusan 8iii): benar-benar maju sesudah isi ulang.
           _logAkhirAlami(prev?.key, next.key, 'crossfade');
           mediaItem.add(_toMediaItem(next));
           _emitQueue();
-          await _xfPlayCurrent(next);
+          // Ronde 8105 (B-P2): sama — preload terpasang dipakai.
+          await _xfUsePreloadedOrPlay(next);
         }
       }
     }
@@ -3435,6 +5807,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   /// Alih gapless → crossfade di batas lagu (ADR-002): lagu berjalan
   /// dilanjutkan di pemain A sebagai sumber tunggal (posisi dipertahankan).
   Future<void> _enterCrossfadeFromCurrent() async {
+    final entryToken = _playGen;
     final cur = engine.current;
     if (cur == null) return;
     final pos = _player.position;
@@ -3442,12 +5815,15 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     transitionMode = 'crossfade';
     pendingTransitionMode = null;
     _xfActiveB = false;
+    _sourceTracks = [];
     try {
       await _player.pause();
     } catch (_) {
       /* handoff tetap jalan */
     }
+    if (entryToken != _playGen) return;
     await _xfPlayCurrent(cur, initialPosition: pos);
+    if (entryToken != _playGen) return;
     if (!wasPlaying) await _activePlayer.pause();
   }
 
@@ -3474,26 +5850,54 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   /// Lompat Berikutnya di jalur crossfade: tanpa ramp (perintah manual =
   /// respons seketika); Repeat-Satu dilepas untuk lompatan eksplisit.
   Future<void> _xfSkipNext() async {
+    await _xfSkipNextCore();
+  }
+
+  Future<void> _xfSkipNextCore({int? gen}) async {
+    final entryGen = gen ?? _playGen;
     final cur = engine.current;
     if (cur != null &&
         _activePlayer.position < const Duration(seconds: 30) &&
         _activePlayer.position > const Duration(seconds: 3)) {
       engine.noteSkipped(cur);
     }
-    await _xfResetPlayers();
-    if (engine.effectiveQueue.isEmpty && engine.autoplayActive) {
+    _xfCancelPreload();
+    Track? next;
+    if (engine.effectiveQueue.isNotEmpty) {
+      next = engine.takeNextForCrossfade(manualSkip: true);
+      if (next != null) _tailMutVersion++;
+    } else if (engine.autoplayActive) {
       await _maybeRefill();
+      if (entryGen != _playGen) return;
+      next = engine.takeNextForCrossfade(manualSkip: true);
+      if (next != null) _tailMutVersion++;
+    } else {
+      next = engine.takeNextForCrossfade(manualSkip: true);
+      if (next != null) _tailMutVersion++;
     }
-    final next = engine.takeNextForCrossfade(manualSkip: true);
     if (next == null) {
+      await _xfResetPlayers();
+      if (entryGen != _playGen) return;
       notices.add(l10n.noticeQueueEnded);
       return;
     }
     if (cur != null && cur.key != next.key)
       _closeTrackEvent(cur, completed: false);
+    _pendingRestoreSeek = null;
+    _lastPosition = Duration.zero;
     mediaItem.add(_toMediaItem(next));
     _emitQueue();
-    await _xfPlayCurrent(next);
+    try {
+      await _xfPlayCurrent(next, gen: gen);
+    } catch (e, st) {
+      _handleXfCommandFailure(
+        e,
+        st,
+        what: '"${next.title}"',
+        attempted: next,
+        gen: gen,
+      );
+    }
   }
 
   /// Lompat Sebelumnya di jalur crossfade: > 3 dtk → ulang dari awal;
@@ -3511,16 +5915,30 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       await _activePlayer.seek(Duration.zero);
       return;
     }
-    await _xfResetPlayers();
+    final gen = ++_playGen;
+    _xfCancelPreload();
     final prev = engine.current;
     engine.restorePlayed(engine.played.length - 1);
+    _tailMutVersion++;
     final target = engine.current;
     if (target == null) return;
     if (prev != null && prev.key != target.key)
       _closeTrackEvent(prev, completed: false);
+    _pendingRestoreSeek = null;
+    _lastPosition = Duration.zero;
     mediaItem.add(_toMediaItem(target));
     _emitQueue();
-    await _xfPlayCurrent(target);
+    try {
+      await _xfPlayCurrent(target, gen: gen);
+    } catch (e, st) {
+      _handleXfCommandFailure(
+        e,
+        st,
+        what: '"${target.title}"',
+        attempted: target,
+        gen: gen,
+      );
+    }
   }
 
   // ---------------- perintah publik (dipanggil UI lewat provider) ----------------
@@ -3531,9 +5949,6 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     String? id,
     required String label,
   }) {
-    final gen = ++_playGen;
-    GateMetrics.instance.recordAttempt();
-    _playIntentAt = DateTime.now();
     return _runPlay(() async {
       // Kait F2 (Lanjut Besok): memilih putaran baru membatalkan timer
       // tidur yang masih berjalan — kecuali aksi resume (flag satu-kali
@@ -3549,9 +5964,24 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
             onError: (_) {},
           ); // penanda kartu pengingat latar (v4.1)
       if (tracks.isEmpty) return;
+      // Ronde Bedah Sesi: indeks negatif SELALU
+      // berarti "trek yang diketuk tidak ditemukan" — memutar trek
+      // 0 untuknya selalu salah. Batalkan + log + notis manusia.
+      if (index < 0) {
+        Observability.instance.log(
+          'playtracks-indeks-tidak-sah',
+          'indeks $index untuk "$label" — perintah putar dibatalkan',
+        );
+        notices.add(l10n.noticeTrackNotFound);
+        return;
+      }
       // F2 mode offline: konteks disaring ke lagu yang bisa diputar tanpa jaringan.
       var playable = tracks;
       if (offlineMode) {
+        // Ronde Bedah Sesi: tangkap trek terpilih
+        // SEBELUM saring — sesudah saring indeksnya bergeser
+        // senyap; resolusi ulang berbasis kunci di daftar tersaring.
+        final chosenKey = index < tracks.length ? tracks[index].key : null;
         playable = tracks.where(isOfflinePlayable).toList();
         if (playable.isEmpty) {
           notices.add(l10n.noticeOfflineNonePlayable);
@@ -3562,6 +5992,18 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
             l10n.noticeOfflineSkipped(tracks.length - playable.length),
           );
         }
+        if (chosenKey != null) {
+          final resolved = playable.indexWhere((t) => t.key == chosenKey);
+          if (resolved < 0) {
+            Observability.instance.log(
+              'playtracks-indeks-tidak-sah',
+              'trek terpilih $chosenKey gugur oleh saringan offline untuk "$label" — perintah putar dibatalkan',
+            );
+            notices.add(l10n.noticeTrackNotFound);
+            return;
+          }
+          index = resolved;
+        }
       }
       tracks = playable;
       // ADR-002: perintah putar manual = batas lagu — mode tertunda berlaku SEKARANG.
@@ -3571,6 +6013,8 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         if (!_xfMode) {
           _xfActiveB = false;
           _stopXfMonitor();
+        } else {
+          _sourceTracks = [];
         }
       }
       // Indeks tak sah (mis. daftar hasil diganti di bawah baris yang diketuk)
@@ -3583,6 +6027,13 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
           'indeks $index dari ${tracks.length} trek → $safeIndex ("$label")',
         );
       }
+      // Klaim generasi di titik penerimaan: semua pengembalian
+      // penolakan di atas (daftar kosong, indeks tak sah, saringan
+      // offline) tidak mencuri generasi dari perintah sah yang
+      // masih memuat.
+      final gen = ++_playGen;
+      GateMetrics.instance.recordAttempt();
+      _playIntentAt = DateTime.now();
       // Ronde 8092 D2 (R8a/R8b): perintah putar eksplisit — catat
       // niat putar & mulai episode gagal yang baru.
       _notePlayIntent();
@@ -3594,40 +6045,69 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         _repeatDetector.noteLegitRestart();
       }
       if (prev != null) _closeTrackEvent(prev, completed: false);
-      // Sinyal selera segar untuk konteks mode smart (liked/hitungan bisa berubah sejak boot).
+      // Sinyal selera segar untuk konteks mode smart (B-10: cek generasi
+      // sesudah DB await sebelum memutasi engine/mediaItem/queue).
       if (engine.shuffle == ShuffleMode.smart) {
-        engine.setSmartSignals(
-          likedKeys: await db.likedKeys(),
-          playCounts: await db.playCounts(),
-        );
+        final liked = await db.likedKeys();
+        final counts = await db.playCounts();
+        if (gen != _playGen) {
+          Observability.instance.log(
+            'muat-dibatalkan-generasi',
+            'playTracks "$label": kalah generasi $gen oleh $_playGen sesudah muat sinyal cerdas',
+          );
+          return;
+        }
+        engine.setSmartSignals(likedKeys: liked, playCounts: counts);
       }
       engine.playContext(
         PlayContext(kind: kind, id: id, label: label, tracks: tracks),
         safeIndex,
       );
+      _tailMutVersion++;
       _pendingRestoreSeek = null; // konteks baru: seek pulih tak berlaku lagi
       _lastPosition = Duration.zero;
       // Umpan balik seketika: judul/sampul mini player berubah pada ketukan ini,
       // sebelum resolusi selesai — bukan setelah antrean serial kosong.
-      mediaItem.add(_toMediaItem(engine.current!));
+      final cur = engine.current!;
+      mediaItem.add(_toMediaItem(cur));
       _emitQueue();
       if (_xfMode) {
-        await _xfPlayCurrent(engine.current!, gen: gen);
-        if (gen != _playGen) return; // dikalahkan ketukan lebih baru
-        _trackStartedAt = DateTime.now();
+        var xfOk = false;
+        try {
+          await _xfPlayCurrent(engine.current!, gen: gen);
+          xfOk = true;
+        } catch (e, st) {
+          _handleXfCommandFailure(
+            e,
+            st,
+            what: '"${cur.title}"',
+            attempted: cur,
+            gen: gen,
+          );
+        }
+        if (gen != _playGen || !xfOk) return; // dikalahkan atau gagal
+        if (_trackStartedKey != cur.key &&
+            _lastCommittedSourceKey == cur.key.toString()) {
+          _stampTrackStarted(cur.key);
+        }
         _emitQueue();
         unawaited(_maybeRefill());
         return;
       }
-      await _buildOrNotify(
+      final built = await _buildOrNotify(
         fromFullIndex: 0,
         autoplay: true,
-        what: '"${engine.current!.title}"',
+        what: '"${cur.title}"',
         gen: gen,
         firstOnly: true,
+        userCommand: true,
       );
       if (gen != _playGen) return; // dikalahkan ketukan lebih baru
-      _trackStartedAt = DateTime.now();
+      if (!built) {
+        _reconcileFailedPlayCommand(attempted: cur);
+        return;
+      }
+      _stampTrackStarted(cur.key);
       _emitQueue();
       unawaited(_extendSourceToQueue(gen: gen)); // tahap 2 jendela: sisa trek di latar
       unawaited(_maybeRefill());
@@ -3645,29 +6125,56 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         if (!_xfMode) {
           _xfActiveB = false;
           _stopXfMonitor();
+        } else {
+          _sourceTracks = [];
         }
       }
+      final prev = engine.current;
+      if (prev != null) _closeTrackEvent(prev, completed: false);
+      _notePlayIntent();
       engine.playRadio(seed);
+      _tailMutVersion++;
+      _pendingRestoreSeek = null;
       _lastPosition = Duration.zero;
       mediaItem.add(_toMediaItem(seed));
       _emitQueue();
       if (_xfMode) {
-        await _xfPlayCurrent(seed, gen: gen);
-        if (gen != _playGen) return;
-        _trackStartedAt = DateTime.now();
+        var xfOk = false;
+        try {
+          await _xfPlayCurrent(seed, gen: gen);
+          xfOk = true;
+        } catch (e, st) {
+          _handleXfCommandFailure(
+            e,
+            st,
+            what: 'radio "${seed.title}"',
+            attempted: seed,
+            gen: gen,
+          );
+        }
+        if (gen != _playGen || !xfOk) return;
+        if (_trackStartedKey != seed.key &&
+            _lastCommittedSourceKey == seed.key.toString()) {
+          _stampTrackStarted(seed.key);
+        }
         _emitQueue();
         unawaited(_maybeRefill());
         return;
       }
-      await _buildOrNotify(
+      final built = await _buildOrNotify(
         fromFullIndex: 0,
         autoplay: true,
         what: 'radio "${seed.title}"',
         gen: gen,
         firstOnly: true,
+        userCommand: true,
       );
       if (gen != _playGen) return;
-      _trackStartedAt = DateTime.now();
+      if (!built) {
+        _reconcileFailedPlayCommand(attempted: seed);
+        return;
+      }
+      _stampTrackStarted(seed.key);
       _emitQueue();
       unawaited(_maybeRefill());
     });
@@ -3691,30 +6198,57 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         if (!_xfMode) {
           _xfActiveB = false;
           _stopXfMonitor();
+        } else {
+          _sourceTracks = [];
         }
       }
+      final prev = engine.current;
+      if (prev != null) _closeTrackEvent(prev, completed: false);
+      _notePlayIntent();
       engine.playRadioFromPage(seed: seed, page: page, startIndex: startIndex);
+      _tailMutVersion++;
       final current = engine.current ?? seed;
+      _pendingRestoreSeek = null;
       _lastPosition = Duration.zero;
       mediaItem.add(_toMediaItem(current));
       _emitQueue();
       if (_xfMode) {
-        await _xfPlayCurrent(current, gen: gen);
-        if (gen != _playGen) return;
-        _trackStartedAt = DateTime.now();
+        var xfOk = false;
+        try {
+          await _xfPlayCurrent(current, gen: gen);
+          xfOk = true;
+        } catch (e, st) {
+          _handleXfCommandFailure(
+            e,
+            st,
+            what: 'radio "${seed.title}"',
+            attempted: current,
+            gen: gen,
+          );
+        }
+        if (gen != _playGen || !xfOk) return;
+        if (_trackStartedKey != current.key &&
+            _lastCommittedSourceKey == current.key.toString()) {
+          _stampTrackStarted(current.key);
+        }
         _emitQueue();
         unawaited(_maybeRefill());
         return;
       }
-      await _buildOrNotify(
+      final built = await _buildOrNotify(
         fromFullIndex: 0,
         autoplay: true,
         what: 'radio "${seed.title}"',
         gen: gen,
         firstOnly: true,
+        userCommand: true,
       );
       if (gen != _playGen) return;
-      _trackStartedAt = DateTime.now();
+      if (!built) {
+        _reconcileFailedPlayCommand(attempted: current);
+        return;
+      }
+      _stampTrackStarted(current.key);
       _emitQueue();
       unawaited(_maybeRefill());
     });
@@ -3737,17 +6271,50 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         engine.current = t;
         engine.manual.remove(t);
         engine.noteCycleCurrent();
+        _tailMutVersion++;
+        _notePlayIntent();
+        _pendingRestoreSeek = null;
+        _lastPosition = Duration.zero;
+        final gen = ++_playGen;
         mediaItem.add(_toMediaItem(t));
+        _emitQueue();
         if (_xfMode) {
-          await _xfPlayCurrent(t);
+          var xfOk = false;
+          try {
+            await _xfPlayCurrent(t, gen: gen);
+            xfOk = true;
+          } catch (e, st) {
+            _handleXfCommandFailure(
+              e,
+              st,
+              what: '"${t.title}"',
+              attempted: t,
+              gen: gen,
+            );
+          }
+          if (gen != _playGen || !xfOk) return;
+          if (_trackStartedKey != t.key &&
+              _lastCommittedSourceKey == t.key.toString()) {
+            _stampTrackStarted(t.key);
+          }
         } else {
-          await _buildOrNotify(
+          final built = await _buildOrNotify(
             fromFullIndex: 0,
             autoplay: true,
             what: '"${t.title}"',
+            gen: gen,
+            firstOnly: true,
+            userCommand: true,
           );
+          if (gen != _playGen) return;
+          if (!built) {
+            _reconcileFailedPlayCommand(attempted: t);
+            return;
+          }
+          _stampTrackStarted(t.key);
         }
       } else {
+        _tailMutVersion++;
         if (_xfMode) {
           // Monitor crossfade membaca kepala antrean secara live — tak ada
           // sumber yang perlu dibangun ulang.
@@ -3767,12 +6334,6 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
 
   /// Tambah banyak ke ekor Berikutnya (Ronde Tambahan 2015, halaman
   /// Radio: "Tambah ke antrean" atas seluruh daftar bangkitan).
-  /// Mengembalikan jumlah trek yang benar-benar masuk. Semantik mengikuti
-  /// [enqueue] satu-satu: mode offline menyaring trek yang tak bisa
-  /// diputar luring (dengan satu pemberitahuan ringkas); pemain yang
-  /// menganggur memulai trek pertama, sisanya mengantre — pemutaran yang
-  /// sedang berjalan tidak pernah dibangun ulang/dijeda oleh tambahan di
-  /// ekor (jalur yang sama seperti "Tambah ke Antrian" tunggal).
   Future<int> enqueueAll(List<Track> tracks) {
     return _serial(() async {
       var added = tracks;
@@ -3790,19 +6351,54 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         engine.current = first;
         engine.manual.remove(first);
         engine.noteCycleCurrent();
+        _tailMutVersion++;
+        _notePlayIntent();
+        _pendingRestoreSeek = null;
+        _lastPosition = Duration.zero;
+        final gen = ++_playGen;
         mediaItem.add(_toMediaItem(first));
+        _emitQueue();
         if (_xfMode) {
-          await _xfPlayCurrent(first);
+          var xfOk = false;
+          try {
+            await _xfPlayCurrent(first, gen: gen);
+            xfOk = true;
+          } catch (e, st) {
+            _handleXfCommandFailure(
+              e,
+              st,
+              what: 'antrean massal "${first.title}"',
+              attempted: first,
+              gen: gen,
+            );
+          }
+          if (gen != _playGen || !xfOk) return added.length;
+          if (_trackStartedKey != first.key &&
+              _lastCommittedSourceKey == first.key.toString()) {
+            _stampTrackStarted(first.key);
+          }
         } else {
-          await _buildOrNotify(
+          final built = await _buildOrNotify(
             fromFullIndex: 0,
             autoplay: true,
             what: 'antrean massal "${first.title}"',
+            gen: gen,
+            firstOnly: true,
+            userCommand: true,
           );
+          if (gen != _playGen) return added.length;
+          if (!built) {
+            _reconcileFailedPlayCommand(attempted: first);
+            return added.length;
+          }
+          _stampTrackStarted(first.key);
+          unawaited(_extendSourceToQueue(gen: gen));
         }
       } else if (_xfMode) {
+        _tailMutVersion++;
         _emitQueue();
       } else {
+        _tailMutVersion++;
         await _extendSourceToQueue();
       }
       _emitQueue();
@@ -3832,6 +6428,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       }
       removed += autoRemoved.length;
       if (removed > 0) {
+        _tailMutVersion++;
         await _syncTailAfterMutation('hapus massal dari antrean');
         _emitQueue();
       }
@@ -3846,6 +6443,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       final t = engine.extractQueued(section, index, key);
       if (t == null) return;
       engine.enqueueNext(t);
+      _tailMutVersion++;
       await _syncTailAfterMutation('putar berikutnya dari antrean');
       _emitQueue();
     });
@@ -3859,6 +6457,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       final t = engine.extractQueued(section, index, key);
       if (t == null) return;
       engine.enqueueLater(t);
+      _tailMutVersion++;
       await _syncTailAfterMutation('pindah ke akhir antrean');
       _emitQueue();
     });
@@ -3887,6 +6486,65 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   /// di sini — dikalahkan bukan galat; galat pembangunan lain tetap
   /// DILEMPAR agar rantai jatuh-balik pemanggil (khususnya pemulihan
   /// galat putar) tidak berubah perilakunya.
+  /// Panaskan resolusi kepala gapless berikut (Ronde 8105, B-P3).
+  ///
+  /// Bukti bangku 8105 §3: anak malas WIRO gagal resolusi saat
+  /// disisipkan di pemadaman, batas maju ke anak yang belum siap,
+  /// pemain diam 28 dtk lalu lewati — anak malas hanya teresolusi
+  /// saat diminta byte (di batas). Pemanas ini memanggil resolusi
+  /// EAGER anak adaptif (anak 2) lebih awal, mengisi cache resolver
+  /// yang sama dengan yang dipakai anak malas nantinya — jadi saat
+  /// batas tiba, anak itu tinggal memakai URL yang sudah siap.
+  /// Bukan _rebuildTail: memasang ulang sumber akan mengganggu trek
+  /// berjalan; bukan anak proxy: resolusinya malas (tak ada yang
+  /// dipanaskan). Satu pemanas pada satu waktu; kegagalan dicoba
+  /// lagi terjadwal oleh pengait (maks 3/kepala). Pemanas TIDAK
+  /// menyelamatkan pemadaman sepanjang jendela (pemanas ikut gagal)
+  /// — di situ yang menyelamatkan hanyalah lewati-kepala-tak-siap
+  /// dengan cepat; itu tindak lanjut di luar ronde ini.
+  Future<void> _gaplessPrewarm(Track head) async {
+    if (_gaplessPrewarmInFlightKey != null) return;
+    _gaplessPrewarmInFlightKey = head.key;
+    _gaplessPrewarmLastAttemptAt = DateTime.now();
+    try {
+      await _ladder.childFor(
+        head,
+        LoadLadder.rungAdaptiveUri,
+        strict: true,
+        stillWanted: () =>
+            !_xfMode &&
+            engine.current != null &&
+            _xfHead?.key == head.key,
+      );
+      _gaplessPrewarmLastSuccessAt = DateTime.now();
+      _gaplessPrewarmLastSuccessKey = head.key;
+      _gaplessPrewarmRetryCount = 0;
+      _gaplessPrewarmFailedKey = null;
+      Observability.instance.log(
+        'gapless-prewarm',
+        '"${head.title}": resolusi kepala berikut dipanaskan '
+            '(sisa trek berjalan ≤20 dtk)',
+      );
+    } catch (e) {
+      // Kepala BERGANTI sejak kegagalan terakhir — anggaran segar
+      // untuk kepala baru ini.
+      if (_gaplessPrewarmFailedKey != head.key) {
+        _gaplessPrewarmRetryCount = 0;
+      }
+      _gaplessPrewarmFailedKey = head.key;
+      _gaplessPrewarmRetryCount++;
+      Observability.instance.log(
+        'gapless-prewarm-gagal',
+        '"${head.title}": ${describeError(e)} '
+            '(coba ke-$_gaplessPrewarmRetryCount)',
+      );
+    } finally {
+      if (_gaplessPrewarmInFlightKey == head.key) {
+        _gaplessPrewarmInFlightKey = null;
+      }
+    }
+  }
+
   Future<bool> _rebuildTail({int? gen, bool firstOnly = false}) async {
     if (_xfMode) return false; // jalur crossfade tidak memakai sumber gabungan
     // Pertahankan trek berjalan & posisinya; sumber dibangun ulang dari current.
@@ -3917,11 +6575,15 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         what: 'bangun ulang ekor antrean',
         gen: gen,
         firstOnly: firstOnly,
+        honorDoor: false,
       );
     } on _Superseded {
       return false; // dikalahkan di titik komit: sumber tidak terpasang
     } on DirectSuperseded {
       return false; // resolusi dibuang dari antrean: alasan yang sama
+    } catch (e) {
+      if (isInterruptionError(e)) return false;
+      rethrow;
     }
     // _buildSource juga bisa kembali normal sesudah penjaga pasca-pasang
     // (generasi berubah SELAMA setAudioSource): sumber sempat terpasang
@@ -3930,28 +6592,15 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     return true;
   }
 
-  /// Sinkronkan sumber gabungan sesudah mutasi antrean (temuan vonis
-  /// 2008 #3): utamakan EDIT BEDAH pada anak-anak sumber sesudah trek
-  /// berjalan agar audio yang sedang berbunyi tidak pernah disiapkan
-  /// ulang oleh aksi antrean. Bangun ulang penuh ([_rebuildTail]) hanya
-  /// menjadi jalan jatuh-balik bila keadaan sumber tidak bisa dipetakan
-  /// dengan aman (belum ada sumber, indeks pemutar tak selaras, atau
-  /// editnya sendiri gugur).
   Future<void> _syncTailAfterMutation(String what, {int growTailBy = 0}) async {
     if (_xfMode) return; // jalur crossfade tidak memakai sumber gabungan
+    final entryGen = _playGen;
     if (!await _trySyncTailSurgical(what, growTailBy: growTailBy)) {
-      // Ronde 8057: generasi BERJALAN diteruskan tanpa klaim — mutasi
-      // antrean bukan perintah putar dan tidak boleh membatalkan
-      // pembangunan ketukan yang sedang terbang; tetapi bila perintah
-      // putar yang lebih baru datang di tengah bangun jatuh-balik ini,
-      // bangunnya gugur di titik komit ketimbang memasang jendela
-      // berjangkar trek lama di atas sumber perintah pemenang
-      // (mekanisme sentak-balik yang sama dengan cabang pulih play()).
-      // Hasil FALSE diabaikan di sini: perintah pemenang membangun
-      // sumbernya dari antrean mesin yang SUDAH termutasi, jadi sumber
-      // akhir tetap mencerminkan mutasi. firstOnly TIDAK dipakai:
-      // maksud sinkron ekor adalah memulihkan seluruh ekor jendela
-      // hasil mutasi, bukan memotongnya menjadi satu trek.
+      if (entryGen != _playGen || _xfMode) return;
+      if (_gaplessBuildsInFlight > 0 && _gaplessBuildGen == _playGen) {
+        _tailMutationPendingBuild = true;
+        return;
+      }
       await _rebuildTail(gen: _playGen);
     }
   }
@@ -3962,6 +6611,8 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   Future<bool> _trySyncTailSurgical(String what, {int growTailBy = 0}) async {
     final src = _source;
     if (src == null || _sourceTracks.isEmpty) return false;
+    final entryGen = _playGen;
+    final mutBefore = _tailMutVersion;
     final curIdx = _player.currentIndex;
     if (curIdx == null || curIdx < 0 || curIdx >= _sourceTracks.length) {
       return false;
@@ -3976,9 +6627,6 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     final desired = eff.sublist(0, target);
     final edits = planTailEdits(loadedTail, desired);
     if (edits.isEmpty) return true;
-    // Resolusi anak sisipan SEBELUM menyentuh sumber: jendela waktu di
-    // mana sumber dan potretnya bisa berbeda pendapat dibuat sekecil
-    // mungkin — sesudah ini hanya operasi daftar yang cepat.
     final removes = edits.whereType<TailRemove>().toList()
       ..sort((a, b) => b.tailIndex.compareTo(a.tailIndex));
     final inserts = edits.whereType<TailInsert>().toList()
@@ -3988,19 +6636,63 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     try {
       final children = <int, AudioSource>{};
       for (final e in inserts) {
-        children[e.tailIndex] = await _childFor(e.track);
+        children[e.tailIndex] = await _childFor(
+          e.track,
+          stillWanted: () =>
+              !_xfMode &&
+              identical(_source, src) &&
+              entryGen == _playGen &&
+              _player.currentIndex == curIdx,
+        );
       }
-      // Hapus menurun: indeks anak di bawah titik cabut tidak bergeser,
-      // dan indeks trek berjalan (di bawah semua titik cabut) tak berubah.
-      for (final e in removes) {
-        await src.removeAt(curIdx + 1 + e.tailIndex);
-        _sourceTracks.removeAt(curIdx + 1 + e.tailIndex);
+      final idxNow = _player.currentIndex;
+      final valid = canApplySurgicalTailEdits(
+        xfMode: _xfMode,
+        sameSource: identical(_source, src),
+        sameGen: entryGen == _playGen,
+        sameMutVersion: _tailMutVersion == mutBefore,
+        indexValid: idxNow != null && idxNow >= 0 && idxNow < _sourceTracks.length,
+        sameCurrentIndex: idxNow == curIdx,
+        sameCurrentKey:
+            idxNow != null &&
+            idxNow >= 0 &&
+            idxNow < _sourceTracks.length &&
+            engine.current?.key == cur.key &&
+            _sourceTracks[idxNow].key == cur.key,
+      );
+      if (!valid) {
+        Observability.instance.log(
+          'bedah-antrean-batal',
+          '$what: keadaan berubah selama resolusi sisipan — jatuh ke bangun ulang',
+        );
+        return false;
       }
-      // Sisip menaik pada koordinat tujuan: setiap sisipan menggeser
-      // tepat item-item yang memang harus berada sesudahnya.
-      for (final e in inserts) {
-        await src.insert(curIdx + 1 + e.tailIndex, children[e.tailIndex]!);
-        _sourceTracks.insert(curIdx + 1 + e.tailIndex, e.track);
+      _surgicalApplying = true;
+      try {
+        for (final e in removes) {
+          final targetIdx = curIdx + 1 + e.tailIndex;
+          if (!identical(_source, src) ||
+              _player.currentIndex != curIdx ||
+              targetIdx < 0 ||
+              targetIdx >= _sourceTracks.length) {
+            return false;
+          }
+          await src.removeAt(targetIdx);
+          _sourceTracks.removeAt(targetIdx);
+        }
+        for (final e in inserts) {
+          final targetIdx = curIdx + 1 + e.tailIndex;
+          if (!identical(_source, src) ||
+              _player.currentIndex != curIdx ||
+              targetIdx < 0 ||
+              targetIdx > _sourceTracks.length) {
+            return false;
+          }
+          await src.insert(targetIdx, children[e.tailIndex]!);
+          _sourceTracks.insert(targetIdx, e.track);
+        }
+      } finally {
+        _surgicalApplying = false;
       }
     } catch (err) {
       Observability.instance.log(
@@ -4032,6 +6724,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
           ); // L-06: menghapus dari Putar Otomatis = sinyal negatif sesi
       }
       if (removed != null) {
+        _tailMutVersion++;
         await _syncTailAfterMutation('hapus dari antrean');
         _emitQueue();
       }
@@ -4043,6 +6736,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       if (section == 'manual') engine.moveIn(engine.manual, from, to);
       if (section == 'continuation')
         engine.moveIn(engine.continuation, from, to);
+      _tailMutVersion++;
       await _syncTailAfterMutation('geser antrean');
       _emitQueue();
     });
@@ -4050,13 +6744,9 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
 
   Future<void> clearQueue() {
     return _serial(() async {
-      // v4.4.3: Bersihkan antrean = sesi baru (keputusan pemilik) — bukan
-      // sekadar membuang daftar. Mesin mengakhiri sesi (benih = trek berjalan
-      // saja, sinyal sesi direset, sessionId naik sehingga batch lama yang
-      // masih terbang tertolak), ekor sumber dibangun ulang dari trek
-      // berjalan, lalu sambungan disiapkan ulang dari jangkar baru itu.
       if (_xfMode) _xfCancelPreload(); // preload lama ikut terbuang
       engine.resetSessionToCurrent();
+      _tailMutVersion++;
       await _syncTailAfterMutation('bersihkan antrean');
       _emitQueue();
       if (engine.current != null && engine.autoplayActive) {
@@ -4080,7 +6770,6 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         onManualPlayAction?.call();
       } catch (_) {}
     }
-    final gen = ++_playGen;
     return _runPlay(() async {
       final prev = engine.current;
       // Ronde 8087: jumpTo ke kunci trek yang SEDANG berjalan memulai
@@ -4097,6 +6786,13 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
           return;
         }
       }
+      // Perintah tertolak TIDAK boleh membatalkan pekerjaan sah yang
+      // masih memuat: generasi putar baru diklaim hanya di titik
+      // penerimaan — sesudah penjaga offline dan sesudah keberadaan
+      // target dipastikan. Lompatan yang ditolak atau yang targetnya
+      // tak ada tidak mencuri generasi dari muatan yang berjalan.
+      if (!engine.fullQueue.any((t) => t.key == k)) return;
+      final gen = ++_playGen;
       // ADR-002: perintah putar manual = batas lagu.
       if (pendingTransitionMode != null) {
         transitionMode = pendingTransitionMode!;
@@ -4104,10 +6800,14 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         if (!_xfMode) {
           _xfActiveB = false;
           _stopXfMonitor();
+        } else {
+          _sourceTracks = [];
         }
       }
+      final isExplicitUserJump = !_advancingFromCompleted;
       final target = engine.jumpTo(k);
       if (target == null) return;
+      _tailMutVersion++;
       // Ronde 8092 D2 (R8a/R8b): lompatan yang berhasil terkomit ke
       // mesin = perintah putar eksplisit — niat putar dicatat dan
       // penghitung gagal episode lama direset di pintu ini (reset
@@ -4115,25 +6815,46 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       _notePlayIntent();
       if (prev != null && prev.key != target.key)
         _closeTrackEvent(prev, completed: false);
+      _pendingRestoreSeek = null;
       _lastPosition = Duration.zero;
       mediaItem.add(_toMediaItem(target));
       _emitQueue();
       if (_xfMode) {
-        await _xfPlayCurrent(target, gen: gen);
-        if (gen != _playGen) return;
-        _trackStartedAt = DateTime.now();
+        var xfOk = false;
+        try {
+          await _xfPlayCurrent(target, gen: gen);
+          xfOk = true;
+        } catch (e, st) {
+          _handleXfCommandFailure(
+            e,
+            st,
+            what: '"${target.title}"',
+            attempted: target,
+            gen: gen,
+          );
+        }
+        if (gen != _playGen || !xfOk) return;
+        if (_trackStartedKey != target.key &&
+            _lastCommittedSourceKey == target.key.toString()) {
+          _stampTrackStarted(target.key);
+        }
         _emitQueue();
         return;
       }
-      await _buildOrNotify(
+      final built = await _buildOrNotify(
         fromFullIndex: _currentFullIndex,
         autoplay: true,
         what: '"${target.title}"',
         gen: gen,
         firstOnly: true,
+        userCommand: isExplicitUserJump,
       );
       if (gen != _playGen) return;
-      _trackStartedAt = DateTime.now();
+      if (!built) {
+        _reconcileFailedPlayCommand(attempted: target);
+        return;
+      }
+      _stampTrackStarted(target.key);
       _emitQueue();
       unawaited(_extendSourceToQueue(gen: gen));
     });
@@ -4143,12 +6864,10 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     engine.autoplaySessionOn = on;
     if (!on) {
       engine.clearAutoplay();
+      _tailMutVersion++;
       await _syncTailAfterMutation('putar otomatis sesi mati');
     }
     _emitQueue();
-    // Menyalakan saklar = perintah eksplisit: isi sambungan SEKARANG juga,
-    // jangan menunggu antrean menipis (cacat v4.4.2-2: tanpa paksa, saklar
-    // di tengah sesi berantrean panjang tidak mengisi apa pun).
     if (on) unawaited(_maybeRefill(force: true));
   }
 
@@ -4157,12 +6876,10 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     await db.setPref('playback.autoplay', on);
     if (!on) {
       engine.clearAutoplay();
+      _tailMutVersion++;
       await _syncTailAfterMutation('putar otomatis global mati');
     }
     _emitQueue();
-    // Menyalakan saklar = perintah eksplisit: isi sambungan SEKARANG juga,
-    // jangan menunggu antrean menipis (cacat v4.4.2-2: tanpa paksa, saklar
-    // di tengah sesi berantrean panjang tidak mengisi apa pun).
     if (on) unawaited(_maybeRefill(force: true));
   }
 
@@ -4244,134 +6961,113 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     // dicatat & episode gagal direset (perintah eksplisit tidak
     // mewarisi hukuman berhenti-otomatis episode sebelumnya).
     _notePlayIntent();
+    var entryToken = _playGen;
     if (_xfMode) {
-      // Sesi yang dipulihkan dari penyimpanan (proses baru) belum punya sumber di
-      // pemutar — play() polos pada pemutar kosong adalah no-op SENYAP.
-      // D-06: bangun ulang HANYA bila sumber belum pernah dibangun pada proses
-      // ini. Sesudah sumber hidup, play() redundan cukup melanjutkan pemain
-      // yang bersumber — membangun ulang di sini memulai trek dari 0 dan
-      // menolkan posisi tersimpan (jebakan stack terbukti di emulator).
-      if (!_sourceBuiltThisProcess &&
-          _activePlayer.audioSource == null &&
-          engine.current != null) {
+      final cur = engine.current!;
+      final needBuild =
+          (!_sourceBuiltThisProcess && _activePlayer.audioSource == null) ||
+          (_lastCommittedSourceKey != cur.key.toString() &&
+              !(_xfInstallBusy && _xfInstallGen == _playGen) &&
+              !_xfRamping);
+      if (needBuild) {
         final seek = _pendingRestoreSeek ?? Duration.zero;
+        var xfOk = false;
         try {
-          await _xfPlayCurrent(engine.current!, initialPosition: seek);
+          await _xfPlayCurrent(cur, initialPosition: seek);
+          xfOk = true;
         } catch (e) {
-          // Pembangunan trek pulih gagal (Ronde Bug Notifikasi): jangan
-          // biarkan galat lolos tanpa keadaan — catat, segarkan cache trek
-          // ini (URL tersimpan bisa jadi biang TYPE_SOURCE), dan kembali
-          // TANPA niat putar pada pemain tak bersumber.
           Observability.instance.log(
             'putar-gagal-tanpa-sumber',
-            '"${engine.current!.title}" (crossfade): ${describeError(e)}',
+            '"${cur.title}" (crossfade): ${describeError(e)}',
           );
-          await db.clearStreamCacheFor(engine.current!.key);
+          await db.clearStreamCacheFor(cur.key);
+          _reconcileFailedPlayCommand(attempted: cur);
           return;
         }
+        if (entryToken != _playGen || !xfOk) return;
         _pendingRestoreSeek = null;
         if (seek > Duration.zero) {
           try {
             await _activePlayer.seek(seek);
           } catch (_) {}
         }
+        if (_trackStartedKey != cur.key &&
+            _lastCommittedSourceKey == cur.key.toString()) {
+          _stampTrackStarted(cur.key);
+        }
       } else {
-        final audible = _player.audioSource != null ? _player : _playerB;
-        // Ronde 8057: cabang putar-di-tempat yang sama cacatnya dengan
-        // jalur gapless — pemain crossfade yang completed (trek terakhir
-        // tanpa ramp/sambungan) mengabaikan play(); putar-balik ke awal
-        // dulu pada pemain yang AKAN berbunyi itu juga (lihat
-        // shouldRewindBeforePlay). Hanya trek berjalan yang diputar-balik;
-        // mesin ramp/preload tidak disentuh.
+        final audible = _activePlayer;
         if (shouldRewindBeforePlay(audible.processingState)) {
-          // Ronde 8087: putar-balik ini mulai-ulang yang sah — tandai
-          // detektor TEPAT SEBELUM seek 0-nya (keputusan 3b).
           _repeatDetector.noteLegitRestart();
           try {
             await audible.seek(Duration.zero);
           } catch (_) {
             /* putar-balik gagal: play() tetap dicoba di bawah */
           }
+          if (entryToken != _playGen) return;
         }
+        if (_trackStartedKey != cur.key) _stampTrackStarted(cur.key);
         await audible.play();
       }
       return;
     }
-    // Sesi yang dipulihkan dari penyimpanan (proses baru) belum punya sumber di
-    // pemutar — play() polos pada pemutar kosong adalah no-op SENYAP: tidak ada
-    // galat, tidak ada bunyi, tombol tampak merespons padahal tak terjadi apa
-    // pun (terbukti di emulator v4.2). Bangun sumber dari trek berjalan dulu.
-    if (_player.audioSource == null && engine.current != null) {
+    final pIdx = _player.currentIndex;
+    final soundingKey =
+        (pIdx != null && pIdx >= 0 && pIdx < _sourceTracks.length)
+        ? _sourceTracks[pIdx].key
+        : null;
+    if ((_player.audioSource == null ||
+            (soundingKey != engine.current!.key &&
+                _gaplessBuildGen != _playGen)) &&
+        engine.current != null) {
       // Sumber kosong = batas lagu: mode tertunda boleh berlaku sekarang.
       if (pendingTransitionMode != null) {
         transitionMode = pendingTransitionMode!;
         pendingTransitionMode = null;
         if (_xfMode) {
+          _sourceTracks = [];
+          final cur = engine.current!;
           final seek = _pendingRestoreSeek ?? Duration.zero;
+          var xfOk = false;
           try {
-            await _xfPlayCurrent(engine.current!, initialPosition: seek);
+            await _xfPlayCurrent(cur, initialPosition: seek);
+            xfOk = true;
           } catch (e) {
             Observability.instance.log(
               'putar-gagal-tanpa-sumber',
-              '"${engine.current!.title}" (crossfade, mode tertunda): ${describeError(e)}',
+              '"${cur.title}" (crossfade, mode tertunda): ${describeError(e)}',
             );
-            await db.clearStreamCacheFor(engine.current!.key);
+            await db.clearStreamCacheFor(cur.key);
+            _reconcileFailedPlayCommand(attempted: cur);
             return;
           }
+          if (entryToken != _playGen || !xfOk) return;
           _pendingRestoreSeek = null;
           if (seek > Duration.zero) {
             try {
               await _activePlayer.seek(seek);
             } catch (_) {}
           }
+          if (_trackStartedKey != cur.key &&
+              _lastCommittedSourceKey == cur.key.toString()) {
+            _stampTrackStarted(cur.key);
+          }
           return;
         }
       }
       final idx = _currentFullIndex;
       if (idx >= 0) {
-        // Ronde 8057: pembangunan pulih ini WAJIB bergenerasi +
-        // firstOnly, meniru persis situs saudara (jumpTo/playTracks/
-        // restoreSleepSession/_previousViaHistory). Dulu keduanya
-        // absen: tanpa firstOnly, _buildSource meresolusi jendela
-        // penuh (≤60 trek) secara SERIAL sebelum bunyi pertama — Putar
-        // pada sesi pulih tampak mati; dan tanpa gen, semua penjaga
-        // kalah-ganti mati (stillWanted, titik komit, pasca-pasang),
-        // jadi saat bangun yang lambat itu akhirnya selesai ia MEMASANG
-        // jendelanya berjangkar di trek pulih tanpa syarat, menimpa apa
-        // pun yang sudah dimulai pengguna selama menunggu — trek pulih
-        // menyentak balik berbunyi (playWhenReady selamat dari
-        // setAudioSource), bahkan melanjutkan di _lastPosition trek
-        // lain. Generasi diklaim DI SINI, bukan di kepala play():
-        // play() juga melayani lanjut-di-tempat pada sumber hidup,
-        // lanjut pasca-interupsi, dan hitungan pola tekan — klaim di
-        // kepala akan membatalkan pembangunan sah yang sedang terbang
-        // demi perintah yang bahkan tidak membangun sumber.
-        // restoreSleepSession mencontohkan pola yang sama: klaim tepat
-        // sebelum pembangunan pulihnya, bukan di pintu fungsi.
         final gen = ++_playGen;
+        entryToken = gen;
         final built = await _buildOrNotify(
           fromFullIndex: idx,
           autoplay: false,
           what: 'sesi yang dipulihkan',
           gen: gen,
           firstOnly: true,
+          userCommand: true,
         );
-        // Ronde 8057: dikalahkan perintah yang lebih baru selama
-        // membangun (_buildOrNotify melaporkan FALSE untuk kelas
-        // batal) — pemilik terbaru yang mengatur pemain dari sini.
-        // JANGAN lanjut ke pembersihan gagal-total di bawah: stop() +
-        // buang cache di sana bisa mematikan sumber perintah pemenang
-        // yang baru terpasang & membuang URL segarnya.
         if (gen != _playGen) return;
-        // Ronde Bug Notifikasi: pembangunan gagal di SEMUA anak tangga
-        // (galatnya sudah dicatat _buildOrNotify) — memanggil
-        // _player.play() di titik ini hanya menyalakan niat zombi
-        // playing=true/proses=idle yang tak pernah berbunyi (terbukti
-        // emulator P1). Berhenti di sini: catat insiden khusus, bersihkan
-        // sisa sumber rusak yang mungkin tertinggal terpasang oleh
-        // setAudioSource yang gagal, buang cache aliran trek ini (URL
-        // tersimpan kedaluwarsa adalah pemicu anak-1 yang terbukti), dan
-        // biarkan ketukan berikutnya mencoba segar.
         if (!built) {
           Observability.instance.log(
             'putar-gagal-tanpa-sumber',
@@ -4383,12 +7079,9 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
             /* pemain memang belum tentu bersumber */
           }
           await db.clearStreamCacheFor(engine.current!.key);
+          _reconcileFailedPlayCommand(attempted: engine.current!);
           return;
         }
-        // D-06: terapkan posisi tersimpan dengan seek eksplisit — jangan
-        // hanya mengandalkan initialPosition setAudioSource (bisa terbuang
-        // senyap untuk sumber proxy/resolving; terbukti di emulator:
-        // sesi 2:14 mulai lagi dari 0:00).
         final seek = _pendingRestoreSeek;
         _pendingRestoreSeek = null;
         if (seek != null && seek > Duration.zero) {
@@ -4399,20 +7092,9 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
           }
           _lastPosition = seek;
         }
-        // Ronde 8057: periksa sekali lagi sesudah seek — perintah yang
-        // datang selama seek tidak boleh dihidupkan oleh _player.play()
-        // penutup di bawah pada sumber pulih yang sudah bukan milik
-        // perintah ini (ekor mekanisme sentak-balik yang sama).
         if (gen != _playGen) return;
-        // Ronde 8057: firstOnly di atas hanya memasang trek pulih;
-        // sisa jendela menyusul di latar, pola tahap-2 yang sama
-        // dengan situs saudara — tanpa ini sesi pulih berhenti sesudah
-        // satu trek karena jendelanya tak pernah terisi.
         unawaited(_extendSourceToQueue(gen: gen));
       } else {
-        // Trek berjalan tidak ditemukan di antrean penuh: tidak ada yang
-        // bisa dibangun — sama seperti di atas, jangan nyalakan niat pada
-        // pemain kosong.
         Observability.instance.log(
           'putar-gagal-tanpa-sumber',
           '"${engine.current!.title}": trek berjalan di luar antrean — niat putar tidak dinyalakan',
@@ -4420,22 +7102,17 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         return;
       }
     }
-    // Ronde 8057: putar-balik WAJIB sebelum play() penutup ini bila
-    // pemain completed — just_audio mengabaikan play() pada keadaan itu
-    // dan trek terakhir antrean tak punya penyelamat indeks-berikutnya,
-    // jadi tanpa seek ini tombol Putar mati sesudah lagu terakhir selesai
-    // alami (lihat shouldRewindBeforePlay). Sumber yang baru dibangun di
-    // cabang sesi-pulih di atas tidak pernah completed di titik ini,
-    // jadi penjaga ini hanya menyala pada putar-di-tempat yang parkir.
     if (shouldRewindBeforePlay(_player.processingState)) {
-      // Ronde 8087: putar-balik ini mulai-ulang yang sah — tandai
-      // detektor TEPAT SEBELUM seek 0-nya (keputusan 3b).
       _repeatDetector.noteLegitRestart();
       try {
         await _player.seek(Duration.zero);
       } catch (_) {
         /* putar-balik gagal: play() tetap dicoba di bawah */
       }
+      if (entryToken != _playGen) return;
+    }
+    if (engine.current != null && _trackStartedKey != engine.current!.key) {
+      _stampTrackStarted(engine.current!.key);
     }
     await _player.play();
   }
@@ -4446,18 +7123,25 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   Future<void> _pauseFromSystem() async {
     // Ronde 8092 D2 (R8a): sebab jeda sistem dicatat di pintunya.
     _lastPauseCause = PauseCause.system;
+    _playIntentActive = false;
+    ++_playGen;
     // Instrumentasi regresi interupsi: jeda sistem selalu tercatat agar
     // rantai peristiwa → jeda → (lanjut?) dapat diaudit dari log insiden.
     Observability.instance.log(
       'jeda-sistem',
       '"${engine.current?.title}" playingSebelum=${_activePlayer.playing}',
     );
+    if (_xfRamping) _xfCancelPreload();
     await _activePlayer.pause();
     _scheduleSave(immediate: true);
   }
 
   @override
   Future<void> pause() async {
+    if (drivingPatterns && !_patternResolving) {
+      _patternPress();
+      return;
+    }
     // Jeda MANUAL (UI, notifikasi, tombol perangkat, perintah suara):
     // lengket — membatalkan hak lanjut-otomatis dari interupsi yang
     // sedang berjalan, dan tidak ada peristiwa pelepasan fokus yang boleh
@@ -4466,14 +7150,13 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     _interruptionPausedAt = null;
     // Ronde 8092 D2 (R8a): sebab jeda pengguna dicatat di pintunya.
     _lastPauseCause = PauseCause.user;
+    _playIntentActive = false;
+    ++_playGen;
     Observability.instance.log(
       'jeda-manual',
       '"${engine.current?.title}" playingSebelum=${_activePlayer.playing}',
     );
-    if (drivingPatterns && !_patternResolving) {
-      _patternPress();
-      return;
-    }
+    if (_xfRamping) _xfCancelPreload();
     await _activePlayer.pause();
     _scheduleSave(immediate: true);
   }
@@ -4563,6 +7246,9 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     // Ronde 8087: seek pengguna pada trek yang sama adalah mulai-ulang
     // yang sah bagi detektor (keputusan 3b) — tandai SEBELUM seek-nya.
     _repeatDetector.noteLegitRestart();
+    // Ronde C4: seek pengguna menang — pelacak pemantau potong hanya
+    // diselaraskan ke posisi tujuan, tidak pernah menembak karenanya.
+    _silenceEngine.syncPosition(position.inMilliseconds);
     return _activePlayer.seek(position);
   }
 
@@ -4579,6 +7265,57 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       'arah=$arah jalur=${_xfMode ? 'crossfade' : 'gapless'} '
           'dari="${asal?.title}" (${asal?.key}) ke=$tujuan',
     );
+  }
+
+  /// B-22: nyalakan pengejar jangkar gapless (tunggal — panggilan saat
+  /// pengejar hidup adalah no-op; ia membaca ulang jangkar tiap putaran).
+  void _kickGaplessChase() {
+    if (_glChaseRunning) return;
+    _glChaseRunning = true;
+    unawaited(_runGaplessChase());
+  }
+
+  /// Pengejar jangkar: seek ABSOLUT ke indeks jendela jangkar, lalu
+  /// nilai ulang — jangkar bisa maju lagi selama seek terbang. Berhenti
+  /// saat jangkar terinvalidasi (generasi/jendela berubah), target di
+  /// luar jendela (blok ekor yang menangani), pemain mencapai/melewati
+  /// jangkar, atau seek tak menghasilkan kemajuan tanpa ketukan baru
+  /// (sisanya urusan eskalasi _verifyAdvance yang dipersenjatai ketukan).
+  Future<void> _runGaplessChase() async {
+    try {
+      while (true) {
+        if (_xfMode) return;
+        if (!_glAnchor.isValidForChase(
+          currentGen: _playGen,
+          windowNow: _sourceTracks,
+        )) {
+          return;
+        }
+        final wIdx = _glAnchor.windowIndex;
+        if (wIdx < 0) return;
+        final booked = _lastBookSourceIndex;
+        if (booked >= wIdx) {
+          // Mendarat (atau terlewati oleh kemajuan alami): burst tuntas.
+          final resume = _glAnchor.resume;
+          _glAnchor.clear();
+          if (resume && !_player.playing) await _player.play();
+          return;
+        }
+        final key = _glAnchor.key!;
+        final genAtSeek = _glAnchor.gen;
+        _skipTargets.record(key, DateTime.now());
+        try {
+          await _player.seek(Duration.zero, index: wIdx);
+        } catch (_) {
+          return; // jaring pengaman: _verifyAdvance milik ketukan
+        }
+        if (_lastBookSourceIndex <= booked && _glAnchor.gen == genAtSeek) {
+          return; // tak ada kemajuan & tak ada ketukan baru
+        }
+      }
+    } finally {
+      _glChaseRunning = false;
+    }
   }
 
   @override
@@ -4602,42 +7339,48 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         _stopXfMonitor();
       }
     }
+    // B-22: gapless — majukan jangkar skip secara SINKRON sebelum log
+    // dan klaim generasi, agar target ketukan ini tercatat apa adanya
+    // dan ketukan berikutnya menumpuk di atas jangkar (bukan di atas
+    // keadaan pemain yang belum berpindah). Tanpa await antara
+    // kemajuan jangkar, log, dan klaim — ketiganya satu tarikan sinkron;
+    // jangkar dicap dengan generasi yang akan diklaim tepat di bawah.
+    ({Track? target, bool wasValid, bool pastEnd})? glAdv;
+    if (!_xfMode) {
+      glAdv = _glAnchor.advance(
+        validGen: _playGen,
+        stampGen: _playGen + 1,
+        windowNow: _sourceTracks,
+        bookedIndex: _lastBookSourceIndex >= 0
+            ? _lastBookSourceIndex
+            : (_player.currentIndex ?? -1),
+        effectiveQueue: engine.effectiveQueue,
+        resumeOnCreate: resumeAfterSkip == true,
+      );
+      if (glAdv.target == null && !glAdv.wasValid) _glAnchor.clear();
+    }
     // Ronde 8092 (F6): catat perintah lompat ini di pintunya.
     _logPerintahLompat(
       'next',
       engine.current,
-      engine.effectiveQueue.isNotEmpty
-          ? '"${engine.effectiveQueue.first.title}" (${engine.effectiveQueue.first.key})'
-          : '(antrean efektif kosong)',
+      glAdv?.target != null
+          ? '"${glAdv!.target!.title}" (${glAdv.target!.key})'
+          : engine.effectiveQueue.isNotEmpty
+              ? '"${engine.effectiveQueue.first.title}" (${engine.effectiveQueue.first.key})'
+              : '(antrean efektif kosong)',
     );
+    final gen = ++_playGen;
     if (_xfMode) {
-      await _xfSkipNext();
+      _sourceTracks = [];
+      await _xfSkipNextCore(gen: gen);
       return;
     }
-    // Ronde 8057: Berikutnya adalah perintah putar manual — klaim
-    // generasi baru seperti jumpTo/playTracks. Klaim diletakkan
-    // sesudah pintu crossfade agar jalur xf tidak berubah. Tanpa
-    // klaim ini, bangun ekor di bawah berjalan tanpa generasi:
-    // tekanan Berikutnya yang beruntun masing-masing membayar bangun
-    // jendela penuh yang tidak pernah bisa dikalahkan, sehingga
-    // responsnya hanya terasa kumulatif, dan bangun yang selesai
-    // belakangan bisa memasang jendela usang di atas perintah yang
-    // lebih baru. Dengan klaim ini, tekanan/perintah yang lebih baru
-    // menggugurkan bangun tekanan sebelumnya di titik komit.
-    final gen = ++_playGen;
+    final wasPlaying = resumeAfterSkip ?? _player.playing;
     final cur = engine.current;
     final curKey = cur?.key;
     final nextKey = engine.effectiveQueue.isNotEmpty
         ? engine.effectiveQueue.first.key
         : null;
-    // Ronde 8063: tandai lompatan perintah ini agar _onIndexChanged
-    // tidak membacanya sebagai akhir alami (lihat _skipTargetKey).
-    // Lewati-galat internal (_onPlayerError) ikut tertandai — trek
-    // yang gagal memang bukan akhir alami juga.
-    if (nextKey != null) {
-      _skipTargetKey = nextKey;
-      _skipTargetAt = DateTime.now();
-    }
     // Prev/next manual: skip < 30 dtk yang diinisiasi pengguna pada trek berjalan = sinyal negatif bila melompat.
     if (cur != null &&
         _player.position < const Duration(seconds: 30) &&
@@ -4647,52 +7390,118 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     if (engine.repeat == RepeatMode.one) {
       // Repeat-satu dilepas sementara untuk lompatan eksplisit.
       await _player.seek(Duration.zero);
+      if (gen != _playGen) return;
     }
-    final hasNext =
-        _player.hasNext ||
-        engine.effectiveQueue.length >
-            _sourceTracks.length - (_player.currentIndex ?? 0) - 1;
-    if (_player.hasNext) {
+    // B-22: rute jangkar gapless. Burst yang mentok di trek terakhir
+    // (jangkar aktif, bukan repeat-semua): pengejaran yang sedang
+    // terbang TIDAK diganggu — beri isi-ulang autoplay satu kesempatan
+    // memajukan jangkar, selain itu notis antrean habis yang jujur.
+    Track? glTarget = glAdv?.target;
+    if (glAdv != null &&
+        glAdv.pastEnd &&
+        glAdv.wasValid &&
+        engine.repeat != RepeatMode.all) {
+      if (engine.autoplayActive) {
+        await _maybeRefill();
+        if (gen != _playGen) return;
+        glTarget = _glAnchor
+            .advance(
+              validGen: gen,
+              stampGen: gen,
+              windowNow: _sourceTracks,
+              bookedIndex: _lastBookSourceIndex >= 0
+                  ? _lastBookSourceIndex
+                  : (_player.currentIndex ?? -1),
+              effectiveQueue: engine.effectiveQueue,
+              resumeOnCreate: false,
+            )
+            .target;
+      }
+      if (glTarget == null) {
+        notices.add(l10n.noticeQueueEnded);
+        return;
+      }
+    }
+    if (glTarget != null && _glAnchor.windowIndex >= 0) {
+      // Target di dalam jendela: persenjatai verifikasi ke target
+      // ketukan ini (target tergantikan per ketukan — jaring eskalasi
+      // selalu menunjuk jangkar terakhir), lalu kejar secara asinkron.
+      if (curKey != null && glTarget.key != curKey) {
+        _verifyAdvance(curKey, glTarget.key, 'skip-manual', gen: gen);
+      }
+      _kickGaplessChase();
+      return;
+    }
+    // Delegasi bungkus repeat-semua saat burst mentok: blok ekor yang
+    // membungkus (satu langkah takeNext dari posisi terbukukan).
+    final glWrapDelegated =
+        glAdv != null && glAdv.pastEnd && glAdv.wasValid && glTarget == null;
+    if (_player.hasNext && glTarget == null && !glWrapDelegated) {
+      // Ronde 8063 / B-05: rekam target lompatan perintah pada antrean FIFO.
+      if (nextKey != null) _skipTargets.record(nextKey, DateTime.now());
       await _player.seekToNext();
-    } else if (engine.effectiveQueue.isNotEmpty) {
-      // Ronde 8092 (F1): harga cabang ini disamakan dengan jumpTo/
-      // playTracks — bangun firstOnly (1 trek ketat, setAudioSource
-      // terkomit sesudah satu resolusi) lalu perluasan latar
-      // _extendSourceToQueue mematerialkan trek berikutnya ke
-      // jendela. Perluasan DIAWAIT di cabang ini (berbeda dari
-      // jumpTo yang unawaited) karena seekToNext di bawah butuh anak
-      // berikutnya benar-benar ada; tanpa itu lompatan jatuh ke
-      // eskalasi 1,5 dtk. Bila bangun dikalahkan perintah yang lebih
-      // baru (FALSE), jangan seek di atas sumber yang bukan milik
-      // tekanan ini — pemilik terbaru yang memajukan putaran dengan
-      // caranya sendiri.
-      if (await _rebuildTail(gen: gen, firstOnly: true)) {
-        await _extendSourceToQueue(gen: gen);
-        if (gen == _playGen) await _player.seekToNext();
+      if (gen != _playGen) return;
+      if (curKey != null && nextKey != null && nextKey != curKey) {
+        _verifyAdvance(curKey, nextKey, 'skip-manual', gen: gen);
       }
-    } else {
-      // Tidak ada berikutnya & Putar Otomatis aktif: paksa isi ulang lalu putar.
+      if (resumeAfterSkip == true && !_player.playing) await _player.play();
+      return;
+    }
+    // B-02: saat !_player.hasNext, majukan mesin secara sinkron dalam urutan
+    // tekan lalu bangun jendela firstOnly tepat di target — bebas antrean
+    // _rebuildTail pada trek lama yang membuang N-1 ketukan saat rentetan.
+    if (engine.effectiveQueue.isEmpty &&
+        engine.autoplayActive &&
+        !(engine.repeat == RepeatMode.all &&
+            (engine.context?.tracks.length ?? 0) > 1)) {
       await _maybeRefill();
-      if (engine.effectiveQueue.isNotEmpty) {
-        // Ronde 8092 (F1): disiplin yang sama persis dengan cabang
-        // di atas (generasi tekanan ini, firstOnly + perluasan,
-        // seek hanya bila bangun terkomit).
-        if (await _rebuildTail(gen: gen, firstOnly: true)) {
-          await _extendSourceToQueue(gen: gen);
-          if (gen == _playGen) await _player.seekToNext();
-        }
+      if (gen != _playGen) return;
+    }
+    // B-22: target jangkar di luar jendela — jalan kaki sinkron sampai
+    // kunci jangkar (bukan satu langkah), lalu jangkar selesai dipakai.
+    // Jalan kaki yang berhenti dini (antrean berubah di tengah burst)
+    // mendarat di posisi jalan kaki terakhir — degradasi yang jujur.
+    Track? next;
+    if (glTarget != null) {
+      var steps = 0;
+      while (engine.current?.key != glTarget.key && steps < 64) {
+        if (engine.takeNextForCrossfade(manualSkip: true) == null) break;
+        steps++;
       }
+      _glAnchor.clear();
+      next = steps > 0 ? engine.current : null;
+    } else {
+      next = engine.takeNextForCrossfade(manualSkip: true);
     }
-    if (!hasNext && engine.effectiveQueue.isEmpty)
+    if (next != null) _tailMutVersion++;
+    if (next == null) {
       notices.add(l10n.noticeQueueEnded);
-    // Verifikasi lompatan (cacat vonis perangkat Tahap 3): satu
-    // pencetan Next WAJIB berarti satu lompatan — bila trek berjalan
-    // belum berpindah sesudah jeda singkat, eskalasi ke jumpTo
-    // (lihat _verifyAdvance).
-    if (curKey != null && nextKey != null && nextKey != curKey) {
-      _verifyAdvance(curKey, nextKey, 'skip-manual');
+      return;
     }
-    if (resumeAfterSkip == true && !_player.playing) await _player.play();
+    if (cur != null && cur.key != next.key) {
+      _closeTrackEvent(cur, completed: false);
+    }
+    _pendingRestoreSeek = null;
+    _lastPosition = Duration.zero;
+    mediaItem.add(_toMediaItem(next));
+    _emitQueue();
+    final built = await _buildOrNotify(
+      fromFullIndex: _currentFullIndex,
+      autoplay: wasPlaying,
+      what: '"${next.title}"',
+      gen: gen,
+      firstOnly: true,
+      userCommand: true,
+    );
+    if (gen != _playGen) return;
+    if (!built) {
+      _reconcileFailedPlayCommand(attempted: next);
+      return;
+    }
+    _stampTrackStarted(next.key);
+    _emitQueue();
+    unawaited(_extendSourceToQueue(gen: gen));
+    unawaited(_maybeRefill());
   }
 
   @override
@@ -4703,6 +7512,8 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     try {
       onManualTrackSkip?.call();
     } catch (_) {}
+    // B-22: perintah Mundur membatalkan jangkar Next yang belum mendarat.
+    _glAnchor.clear();
     // ADR-002: perintah manual = batas lagu (pemulihan putar seperti skipToNext).
     bool? resumeAfterSkip;
     if (pendingTransitionMode != null) {
@@ -4712,12 +7523,11 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       if (!_xfMode) {
         _xfActiveB = false;
         _stopXfMonitor();
+      } else {
+        _sourceTracks = [];
       }
     }
-    // Ronde 8092 (F6): catat perintah lompat ini di pintunya. Tujuan
-    // efektif Mundur bergantung cabang di bawah: >3 dtk / tanpa
-    // pendahulu = ulang trek berjalan; selain itu pendahulu jendela
-    // (gapless) / riwayat sesi (crossfade & gapless-jatuh-riwayat).
+    // Ronde 8092 (F6): catat perintah lompat ini di pintunya.
     final prevPosOver3 = _activePlayer.position > const Duration(seconds: 3);
     String prevTujuan;
     if (prevPosOver3) {
@@ -4736,9 +7546,11 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     }
     _logPerintahLompat('previous', engine.current, prevTujuan);
     if (_xfMode) {
+      _sourceTracks = [];
       await _xfSkipPrevious();
       return;
     }
+    final entryGen = _playGen;
     // Konvensi (PRD 5.4): > 3 dtk → ulang dari awal; ≤ 3 dtk → trek sebelumnya.
     if (_player.position > const Duration(seconds: 3)) {
       // Ronde 8087: restart trek berjalan = mulai-ulang sah.
@@ -4752,36 +7564,34 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         case GaplessPreviousStep.windowPrevious:
           await _player.seekToPrevious();
         case GaplessPreviousStep.historyPrevious:
-          // Ronde 8055: trek yang baru didengar terdampar di luar jendela
-          // sumber (dibangun ulang berjangkar di trek berjalan) tetapi sesi
-          // mengingatnya — mundur lewat riwayat, bukan mengulang trek ini.
-          await _previousViaHistory();
+          await _previousViaHistoryCore(autoplay: resumeAfterSkip == true);
+          return;
         case GaplessPreviousStep.restartCurrent:
           // Ronde 8087: restart trek berjalan = mulai-ulang sah.
           _repeatDetector.noteLegitRestart();
           await _player.seek(Duration.zero);
       }
     }
+    if (entryGen != _playGen) return;
     if (resumeAfterSkip == true && !_player.playing) await _player.play();
   }
 
   /// Mundur gapless lewat riwayat sesi (Ronde 8055): dipakai saat trek yang
   /// baru saja didengar tidak lagi berada di jendela sumber berjalan.
-  /// Langkahnya meniru [jumpTo] — guard offline SEBELUM mutasi (restorePlayed
-  /// mengubah sesi; menolak sesudahnya akan merusak sesi), generasi putar
-  /// baru agar pembangunan usang gugur di titik komit (Ronde 8054), bangun
-  /// ulang dari trek hasil pulih lalu perluas jendela di latar. Status putar
-  /// DIPERTAHANKAN (autoplay: false): seekToPrevious pun tidak mengubahnya —
-  /// Mundur saat dijeda tetap dijeda, saat berbunyi tetap berbunyi.
-  Future<void> _previousViaHistory() async {
+  Future<void> _previousViaHistoryCore({bool autoplay = false}) async {
+    final entryToken = _playGen;
     final target = engine.played.last;
     if (offlineMode && !isOfflinePlayable(target)) {
       await _player.seek(Duration.zero);
+      if (autoplay && entryToken == _playGen && !_player.playing) {
+        await _player.play();
+      }
       return;
     }
     final gen = ++_playGen;
     final prev = engine.current;
     engine.restorePlayed(engine.played.length - 1);
+    _tailMutVersion++;
     final restored = engine.current;
     if (restored == null) return;
     if (prev != null && prev.key != restored.key) {
@@ -4791,15 +7601,20 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     _lastPosition = Duration.zero;
     mediaItem.add(_toMediaItem(restored));
     _emitQueue();
-    await _buildOrNotify(
+    final built = await _buildOrNotify(
       fromFullIndex: _currentFullIndex,
-      autoplay: false,
+      autoplay: autoplay,
       what: '"${restored.title}"',
       gen: gen,
       firstOnly: true,
+      userCommand: true,
     );
     if (gen != _playGen) return;
-    _trackStartedAt = DateTime.now();
+    if (!built) {
+      _reconcileFailedPlayCommand(attempted: restored);
+      return;
+    }
+    _stampTrackStarted(restored.key);
     _emitQueue();
     unawaited(_extendSourceToQueue(gen: gen));
   }
@@ -4823,56 +7638,59 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     await _activePlayer.setLoopMode(
       engine.repeat == RepeatMode.one ? LoopMode.one : LoopMode.off,
     );
+    if (_xfMode && engine.repeat == RepeatMode.one && _xfRamping) {
+      _xfCancelPreload();
+      await _applyVolume();
+    }
     playbackState.add(playbackState.value.copyWith(repeatMode: mode));
     _emitQueue();
   }
 
   @override
-  Future<void> setShuffleMode(AudioServiceShuffleMode mode) async {
-    // Kontrol sistem hanya mengenal acak/mati: mode smart dipertahankan bila
-    // sistem meminta 'acak' (sakelar Acak Cerdas di panel yang mengelolanya).
-    if (mode == AudioServiceShuffleMode.none) {
-      if (engine.shuffle != ShuffleMode.off) {
-        // Ronde 8067: mematikan dari tombol Player/sistem saat mode
-        // cerdas aktif WAJIB setara sakelar acak mati — kembalikan
-        // urutan alami, tulis pref, sinkronkan sumber. Versi lama
-        // hanya membalik flag: urutan cerdas tertinggal, pref tetap
-        // menyala, saklar Pengaturan (berbasis pref) dan lembar
-        // Antrean (berbasis engine) berselisih.
-        // Ronde 8075: kewajiban yang sama kini berlaku untuk fondasi
-        // Jujur (pure) — ia juga memotret urutan alami, jadi jalur ini
-        // memulihkan urutan kapan pun acak menyala, dan menulis kedua
-        // pref lapisan.
+  Future<void> setShuffleMode(AudioServiceShuffleMode mode) {
+    return _serial(() async {
+      // Kontrol sistem hanya mengenal acak/mati: mode smart dipertahankan bila
+      // sistem meminta 'acak' (sakelar Acak Cerdas di panel yang mengelolanya).
+      if (mode == AudioServiceShuffleMode.none) {
+        if (engine.shuffle != ShuffleMode.off) {
+          engine.shuffle = ShuffleMode.off;
+          engine.restoreSmartShuffleOrder();
+          _tailMutVersion++;
+          if (_xfMode &&
+              _xfPreloaded != null &&
+              !_xfRamping &&
+              _xfHead?.key != _xfPreloaded!.key) {
+            _xfCancelPreload();
+          }
+          await db.setPref('playback.smartShuffle', false);
+          await db.setPref('playback.shuffle', false);
+          playbackState.add(playbackState.value.copyWith(shuffleMode: mode));
+          _emitQueue();
+          await _syncTailAfterMutation('acak mati dari tombol putar');
+          return;
+        }
         engine.shuffle = ShuffleMode.off;
-        engine.restoreSmartShuffleOrder();
-        await db.setPref('playback.smartShuffle', false);
-        await db.setPref('playback.shuffle', false);
-        playbackState.add(playbackState.value.copyWith(shuffleMode: mode));
-        _emitQueue();
-        await _syncTailAfterMutation('acak mati dari tombol putar');
-        return;
+      } else if (engine.shuffle != ShuffleMode.smart) {
+        if (engine.shuffle == ShuffleMode.off) {
+          engine.shuffle = ShuffleMode.pure;
+          engine.applyHonestShuffle();
+          _tailMutVersion++;
+          if (_xfMode &&
+              _xfPreloaded != null &&
+              !_xfRamping &&
+              _xfHead?.key != _xfPreloaded!.key) {
+            _xfCancelPreload();
+          }
+          await db.setPref('playback.shuffle', true);
+          playbackState.add(playbackState.value.copyWith(shuffleMode: mode));
+          _emitQueue();
+          await _syncTailAfterMutation('acak jujur menyala dari tombol putar');
+          return;
+        }
       }
-      engine.shuffle = ShuffleMode.off;
-    } else if (engine.shuffle != ShuffleMode.smart) {
-      // Sistem meminta 'acak': mode cerdas TIDAK pernah diturunkan
-      // menjadi murni oleh jalur ini (penjaga 8051). Dari mati,
-      // Ronde 8075 MENERAPKAN fondasi Jujur ke sisa antrean sungguhan
-      // (potret + Fisher–Yates + sinkron ekor) — pure lama hanya
-      // membalik flag dan urutan tidak berubah sampai konteks
-      // berikutnya, sehingga urutan terlihat tak pernah sama dengan
-      // urutan putar. Dari murni: flag sudah benar, tak ada bedah.
-      if (engine.shuffle == ShuffleMode.off) {
-        engine.shuffle = ShuffleMode.pure;
-        engine.applyHonestShuffle();
-        await db.setPref('playback.shuffle', true);
-        playbackState.add(playbackState.value.copyWith(shuffleMode: mode));
-        _emitQueue();
-        await _syncTailAfterMutation('acak jujur menyala dari tombol putar');
-        return;
-      }
-    }
-    playbackState.add(playbackState.value.copyWith(shuffleMode: mode));
-    _emitQueue();
+      playbackState.add(playbackState.value.copyWith(shuffleMode: mode));
+      _emitQueue();
+    });
   }
 
   // ---------------- pemulihan L-10 ----------------
@@ -4902,78 +7720,133 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   /// pemulihan) agar tidak tertelan/dihidupkan lagi oleh penjaga.
   Future<void> _onPlayerError(Object e) async {
     if (isInterruptionError(e)) return;
+    final attr = e is _AttributedError ? e : null;
+    if (isInterruptionError(attr?.cause ?? e)) return;
+    if (_shouldDropAttributedError(attr)) {
+      Observability.instance.log(
+        'galat-terkalahkan-gugur',
+        'kunci=${attr!.trackKey ?? '-'} berjalan=${engine.current?.key.toString() ?? '-'} genGalat=${attr.gen ?? -1} genBerjalan=$_playGen sumber=${attr.isDoorCut ? 'pintu' : 'aliran/pengawas'}',
+      );
+      return;
+    }
     if (_recovering) {
       _recoveryPending = true;
+      // Ronde Bedah Sesi + Change 2: catat atribut trek
+      // penghasil galat tertunda (yang pertama mencatat; tidak ditimpa).
+      _recoveryPendingKey ??= attr?.trackKey ?? engine.current?.key.toString();
+      _recoveryPendingGen ??= attr?.gen ?? _playGen;
+      _recoveryPendingDoorCut |= attr?.isDoorCut ?? false;
+      _recoveryPendingUserCommand |= attr?.userCommand ?? false;
       return;
     }
     _recovering = true;
+    _recoverySuccessKey = null;
     try {
       await _recoverFromPlayerError(e);
     } finally {
       _recovering = false;
       if (_recoveryPending) {
         _recoveryPending = false;
-        unawaited(
-          _onPlayerError(
-            StateError('galat susulan tertunda (penjaga reentri D1)'),
-          ),
-        );
+        final pendingKey = _recoveryPendingKey;
+        final pendingGen = _recoveryPendingGen;
+        final pendingDoorCut = _recoveryPendingDoorCut;
+        final pendingUserCommand = _recoveryPendingUserCommand;
+        _recoveryPendingKey = null;
+        _recoveryPendingGen = null;
+        _recoveryPendingDoorCut = false;
+        _recoveryPendingUserCommand = false;
+        final currentKey = engine.current?.key.toString();
+        if (pendingKey != null &&
+            (currentKey != pendingKey || _recoverySuccessKey == pendingKey)) {
+          Observability.instance.log(
+            'galat-susulan-gugur',
+            'galat tertunda untuk kunci $pendingKey gugur: '
+                '${currentKey != pendingKey ? 'kunci berjalan sudah berbeda ($currentKey)' : 'pemulihan kunci itu sudah berkomit sukses'}',
+          );
+        } else {
+          unawaited(
+            _onPlayerError(
+              _AttributedError(
+                StateError('galat susulan tertunda (penjaga reentri D1)'),
+                trackKey: pendingKey,
+                gen: pendingGen,
+                isDoorCut: pendingDoorCut,
+                userCommand: pendingUserCommand,
+              ),
+            ),
+          );
+        }
+      } else {
+        _recoveryPendingKey = null;
+        _recoveryPendingGen = null;
+        _recoveryPendingDoorCut = false;
+        _recoveryPendingUserCommand = false;
       }
+      _recoverySuccessKey = null;
     }
+  }
+
+  /// Ronde Pemulihan + F-02: segarkan sesi resolver
+  /// DIRECT tanpa memperbarui cap jaringan agar jendela suspect tetap utuh.
+  void _honorSuspectRecovery(Track cur, {required String jalur}) {
+    final capAt = _lastNetworkRejectAt;
+    final capAgeSec = capAt == null
+        ? '-'
+        : '${DateTime.now().difference(capAt).inSeconds} dtk';
+    if (_resolvedDirect[cur.key] == true) directRejectedHook?.call(cur);
+    Observability.instance.log(
+      'pemulihan-tanpa-tangga',
+      '"${cur.title}" jalur=$jalur · vonis suspect segar dihormati (umur cap $capAgeSec)',
+    );
   }
 
   Future<void> _recoverFromPlayerError(Object e) async {
     // v4.3: galat interupsi (muat disela) bukan kegagalan putar — diamkan.
     if (isInterruptionError(e)) return;
+    final attr = e is _AttributedError ? e : null;
+    final rawError = attr?.cause ?? e;
+    if (isInterruptionError(rawError)) return;
     final cur = engine.current;
     if (cur == null) return;
+    if (_shouldDropAttributedError(attr)) {
+      Observability.instance.log(
+        'galat-terkalahkan-gugur',
+        'kunci=${attr!.trackKey ?? '-'} berjalan=${cur.key} genGalat=${attr.gen ?? -1} genBerjalan=$_playGen sumber=${attr.isDoorCut ? 'pintu' : 'aliran/pengawas'}',
+      );
+      return;
+    }
+    final recoveryGen = _playGen;
     GateMetrics.instance.recordFailure();
     if (_xfMode) {
-      // Jalur crossfade: sumber gabungan tidak ada — pemulihan lewat putar
-      // ulang trek berjalan (≤2×), lalu lewati seperti jalur gapless.
-      // Ronde 8059: coba-ulang lewat _xfPlayCurrent kini MENAIKI TANGGA
-      // di dalamnya (anak pemenang lengket berputar ke cadangan), jadi
-      // cabang ini tidak butuh langkah maju-tangga terpisah seperti
-      // cabang gapless — satu putaran tangga penuh terjadi per coba.
-      // Galat interupsi sudah disaring di kepala fungsi ini dan jeda/
-      // berhenti oleh pengguna tidak membangkitkan peristiwa galat,
-      // jadi cadangan tidak pernah terpicu oleh aksi bukan-sumber.
       Observability.instance.log(
         'player-error-xf',
-        '${cur.title}: ${describeError(e)}',
+        '${cur.title}: ${describeError(rawError)}',
       );
       final attemptKey = cur.key.toString();
       final attempts = (_urlAttempts[attemptKey] ?? 0) + 1;
       _urlAttempts[attemptKey] = attempts;
-      if (attempts <= 2 && cur.providerId != 'local') {
-        // Sama seperti cabang gapless di bawah: trek DIRECT-1 yang
-        // ditolak edge dilaporkan dulu (Tahap 3) — tanpa ini, putar
-        // ulang crossfade hanya mengambil URL (tersabotase/ditolak)
-        // yang sama dari cache resolver dan pemulihan DIRECT tak
-        // pernah menyala. Terbukti di emulator build 6030.
-        if (_resolvedDirect[cur.key] == true) directRejectedHook?.call(cur);
+      final suspectHonored = networkSuspect;
+      if (attempts <= 2 && !suspectHonored && cur.providerId != 'local') {
+        if (_resolvedDirect[cur.key] == true) _noteDirectRejected(cur);
         await db.clearStreamCacheFor(cur.key);
+        if (cur.key != engine.current?.key || recoveryGen != _playGen) return;
         try {
-          await _xfPlayCurrent(cur);
+          await _xfPlayCurrent(cur, honorDoor: false);
+          if (cur.key != engine.current?.key || recoveryGen != _playGen) return;
+          unawaited(reassertVisualizer());
           return;
         } catch (_) {
-          /* jatuh ke lewati */
+          if (cur.key != engine.current?.key || recoveryGen != _playGen) return;
         }
       }
+      if (cur.key != engine.current?.key || recoveryGen != _playGen) return;
+      if (suspectHonored) _honorSuspectRecovery(cur, jalur: 'crossfade');
       _consecutiveFailures++;
       notices.add(l10n.noticeSkippedUnplayable(cur.title));
       if (_consecutiveFailures >= 3) {
-        // Ronde 8092 D1 (R1): berhenti-otomatis adalah akhir episode —
-        // galat tertunda tidak boleh menghidupkan pemulihan lagi.
         _recoveryPending = false;
-        // Ronde 8092 D2 (R7a/R7b/R7c + R8a): tembakan dicatat ke log
-        // insiden (dulu SENYAP — satu-satunya jeda tanpa entri),
-        // sebab-jeda ditandai autoStop, dan bentuk terminalnya
-        // BERHENTI BERSIH lewat stop() pemain aktif (idle, posisi 0 —
-        // bukan parkir loading+pause yang tak berpemilik); sesudah
-        // menembak, penghitung episode DITUTUP (reset) agar tidak
-        // diwariskan ke perintah/trek berikutnya.
         _lastPauseCause = PauseCause.autoStop;
+        _playIntentActive = false;
         Observability.instance.log(
           'berhenti-otomatis',
           'gagalBeruntun=$_consecutiveFailures trek="${cur.title}" '
@@ -4989,93 +7862,67 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     }
     Observability.instance.log(
       'player-error',
-      '${cur.title}: ${describeError(e)}',
+      '${cur.title}: ${describeError(rawError)}',
     );
     final attemptKey = cur.key.toString();
     final attempts = (_urlAttempts[attemptKey] ?? 0) + 1;
     _urlAttempts[attemptKey] = attempts;
-    // Ronde 8092 D1 (R2): jangkar beracun — trek ini sudah menggugurkan
-    // SATU bangun-ulang berjangkar secara total di tangga pada episode
-    // ini (anak ketat indeks 0 gugur di semua anak = build-source
-    // gagal untuk jangkar itu). Bangun berikutnya untuk jangkar yang
-    // sama TIDAK dicoba: kedua cabang bangun di bawah dilewati dan
-    // jalur lewati biasa (notis + penghitung gagal beruntun yang
-    // sama) yang berlaku.
+    final suspectHonored = networkSuspect;
     final anchorPoisoned = _anchorBuildFailedKeys.contains(attemptKey);
-    if (attempts <= 2 && !anchorPoisoned && cur.providerId != 'local') {
-      // Trek DIRECT-1 yang ditolak edge: laporkan dulu agar resolusi
-      // ulang menyegarkan sesi minter SATU kali (Tahap 3) — bukan sekadar
-      // URL segar dari sesi yang sama-sama ditolak.
-      if (_resolvedDirect[cur.key] == true) directRejectedHook?.call(cur);
-      // Segarkan URL (buang cache) lalu coba lagi trek yang sama.
+    if (attempts <= 2 &&
+        !anchorPoisoned &&
+        !suspectHonored &&
+        cur.providerId != 'local') {
+      if (_resolvedDirect[cur.key] == true) _noteDirectRejected(cur);
       await db.clearStreamCacheFor(cur.key);
+      if (cur.key != engine.current?.key || recoveryGen != _playGen) return;
       try {
-        // Ronde 8057: generasi BERJALAN diteruskan tanpa klaim —
-        // pemulihan galat tidak boleh mengalahkan ketukan pengguna
-        // yang lebih baru; bila ketukan itu datang di tengah bangun,
-        // bangun gugur (FALSE) dan pemulihan menyerahkan pemain ke
-        // perintah pemenang alih-alih memutar sumber lama di sini.
-        // firstOnly TIDAK dipakai: coba-ulang harus memulihkan ekor
-        // utuh seperti sebelumnya. Galat bangun lain tetap dilempar
-        // _rebuildTail dan tertangkap di bawah seperti perilaku lama.
         if (!await _rebuildTail(gen: _playGen)) return;
         _anchorBuildFailedKeys.remove(attemptKey);
         await _player.play();
+        unawaited(reassertVisualizer());
         return;
       } catch (_) {
-        // Ronde 8092 D1 (R2): bangun berjangkar gugur total di tangga
-        // — tandai jangkar ini beracun untuk episode ini.
+        if (cur.key != engine.current?.key || recoveryGen != _playGen) return;
         _anchorBuildFailedKeys.add(attemptKey);
-        /* jatuh ke anak tangga berikutnya */
       }
     }
-    // v4.2: sebelum menyerah pada trek ini, NAIKKAN TANGGA — pemenang lengket pindah
-    // ke anak berikutnya dan trek dicoba lagi di sana (maks 2 kenaikan per episode
-    // trek; pembangunan ekornya sendiri kembali menaiki tangga dari anak baru itu).
     final advances = _ladderAdvances[attemptKey] ?? 0;
     if (attempts > 2 &&
         !anchorPoisoned &&
+        !suspectHonored &&
         advances < LoadLadder.rungCount - 1 &&
         cur.providerId != 'local') {
       _ladderAdvances[attemptKey] = advances + 1;
       final from = _ladder.stickyRung;
       final to = _ladder.advance();
-      _urlAttempts[attemptKey] = 0; // anggaran coba segar di anak baru
+      _urlAttempts[attemptKey] = 0;
       Observability.instance.log(
         'tangga-muat-maju',
         '"${cur.title}": anak ${from + 1} (${LoadLadder.rungLabel(from)}) → anak ${to + 1} (${LoadLadder.rungLabel(to)}) setelah galat putar berulang',
       );
       notices.add(l10n.noticeTryingOtherPath(cur.title));
       await db.clearStreamCacheFor(cur.key);
+      if (cur.key != engine.current?.key || recoveryGen != _playGen) return;
       try {
-        // Ronde 8057: disiplin yang sama persis dengan coba-ulang
-        // pertama di atas (generasi berjalan tanpa klaim, tanpa
-        // firstOnly, FALSE = pemain sudah milik perintah yang lebih
-        // baru sehingga coba-ulang tangga berhenti di sini).
         if (!await _rebuildTail(gen: _playGen)) return;
         _anchorBuildFailedKeys.remove(attemptKey);
         await _player.play();
+        unawaited(reassertVisualizer());
         return;
       } catch (_) {
-        // Ronde 8092 D1 (R2): sama — gugur total menandai jangkar.
+        if (cur.key != engine.current?.key || recoveryGen != _playGen) return;
         _anchorBuildFailedKeys.add(attemptKey);
-        /* jatuh ke lewati */
       }
     }
+    if (cur.key != engine.current?.key || recoveryGen != _playGen) return;
+    if (suspectHonored) _honorSuspectRecovery(cur, jalur: 'gapless');
     _consecutiveFailures++;
     notices.add(l10n.noticeSkippedUnplayable(cur.title));
     if (_consecutiveFailures >= 3) {
-      // Ronde 8092 D1 (R1): berhenti-otomatis membersihkan tertunda.
       _recoveryPending = false;
-      // Ronde 8092 D2 (R7a/R7b/R7c + R8a): paritas cabang crossfade
-      // di atas — log insiden berhenti-otomatis dengan nilai
-      // penghitung + kunci trek, sebab-jeda autoStop, terminal
-      // BERHENTI BERSIH lewat _player.stop() (idle, posisi 0; trek
-      // tetap terpasang & bisa diputar ulang satu ketuk Putar —
-      // play() pada sumber berhenti melanjutkan dari awal, dan bila
-      // sumber terlepas ia membangun ulang lewat jalur pulih yang
-      // ada), lalu penghitung episode ditutup (reset).
       _lastPauseCause = PauseCause.autoStop;
+      _playIntentActive = false;
       Observability.instance.log(
         'berhenti-otomatis',
         'gagalBeruntun=$_consecutiveFailures trek="${cur.title}" '
@@ -5094,6 +7941,23 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     // Layanan tetap hidup saat aplikasi ditutup dari recents selama memutar (perilaku pemutar musik).
     if (!_activePlayer.playing) await stop();
   }
+}
+
+/// Hasil satu putaran sinkronisasi Visualizer (Ronde 8105, A-P2/A-P3).
+class VisSyncResult {
+  /// Sesi yang berhasil dimulai (atau sudah hidup & terverifikasi).
+  final List<int> started;
+
+  /// Sesi yang gagal dimulai (alasan di Log insiden 'vis-gagal-mulai').
+  final List<int> failed;
+
+  /// Sesi yang dihentikan (gerbang konsumen mati).
+  final List<int> stopped;
+  const VisSyncResult({
+    required this.started,
+    required this.failed,
+    required this.stopped,
+  });
 }
 
 void unawaited(Future<void> f) {

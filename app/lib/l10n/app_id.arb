@@ -11,6 +11,10 @@
   "eqWaitingSession": "Mulai putar lagu agar EQ dapat diterapkan.",
   "eqPreset": "Preset",
   "eqCustom": "Kustom",
+  "eqAutoTitle": "EQ Otomatis",
+  "eqAutoOff": "Mati",
+  "eqAutoCurve": "Aktif — kurva trek ini",
+  "eqAutoWaiting": "Aktif — menunggu data trek",
   "eqBandLabel": "{freq} — {db} dB",
   "@eqBandLabel": {
     "placeholders": {
@@ -918,6 +922,8 @@
     }
   },
   "noticeAutoStop": "Berhenti otomatis: 3 lagu gagal berturut-turut.",
+  "noticeTrackNotFound": "Lagu itu tidak ditemukan — daftarnya baru berubah. Ketuk lagunya sekali lagi.",
+  "playerNetworkTrouble": "Koneksi sedang bermasalah — masih mencoba…",
   "noticeTryingOtherPath": "Mencoba jalur putar lain untuk \"{title}\"…",
   "@noticeTryingOtherPath": {
     "placeholders": {

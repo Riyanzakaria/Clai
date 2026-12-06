@@ -79,6 +79,28 @@ enum DirectFailCause {
   final String label;
 }
 
+/// Ronde Pemulihan: apakah sebab kegagalan
+/// resolusi membuktikan kegagalan jaringan. `noFormat` membuktikan
+/// jaringan bekerja (halaman + data tiba, format saja absen); sebab
+/// gerbang (`disabled`/`demoted`/`excluded`) bukan bukti jaringan segar.
+bool directCauseProvesNetwork(DirectFailCause cause) => switch (cause) {
+      DirectFailCause.noFormat ||
+      DirectFailCause.disabled ||
+      DirectFailCause.demoted ||
+      DirectFailCause.excluded =>
+        false,
+      DirectFailCause.context ||
+      DirectFailCause.session ||
+      DirectFailCause.resolution ||
+      DirectFailCause.solver ||
+      DirectFailCause.minter ||
+      DirectFailCause.rejected ||
+      DirectFailCause.timeout ||
+      DirectFailCause.engine ||
+      DirectFailCause.unknown =>
+        true,
+    };
+
 /// Mode sabotase untuk pementasan bukti di Diagnostik (in-memori saja,
 /// tidak pernah persisten): merusak sig URL hasil resolusi berikutnya
 /// (sekali) atau setiap resolusi (selalu) → edge menolak 403.
@@ -162,6 +184,12 @@ class DirectStreamService {
   /// Bootstrap mengkabelnya ke reset pemenang lengket tangga muat —
   /// tanpa ini satu 403 transien mendemosi jalur adaptif satu sesi.
   void Function()? onRecovered;
+
+  /// Ronde Pemulihan: dipanggil dari
+  /// [_recordFailure] saat sebab kegagalan membuktikan jaringan
+  /// ([directCauseProvesNetwork]), sehingga cap suspect terbit pada
+  /// saat sinyal resolver lahir.
+  void Function(Track track)? onProvenRejection;
 
   /// Trek dengan penolakan yang menunggu bukti pulih (untuk
   /// [onRecovered]). Terpisah dari _trackSuspects: status tersangka
@@ -260,18 +288,19 @@ class DirectStreamService {
   /// Pemanggil serentak untuk (trek, kualitas) yang sama berbagi satu
   /// percobaan; [stillWanted] milik pemanggil PERTAMA yang berlaku.
   Future<StreamInfo?> tryResolve(Track track, StreamQuality quality,
-      {bool Function()? stillWanted}) {
+      {bool Function()? stillWanted, bool forceFresh = false}) {
     final key = '${track.key}|${quality.name}';
     final running = _inFlight[key];
     if (running != null) return running;
-    final fut = _resolvePipeline(track, quality, key, stillWanted: stillWanted);
+    final fut = _resolvePipeline(track, quality, key,
+        stillWanted: stillWanted, forceFresh: forceFresh);
     _inFlight[key] = fut;
     return fut;
   }
 
   Future<StreamInfo?> _resolvePipeline(
       Track track, StreamQuality quality, String key,
-      {bool Function()? stillWanted}) async {
+      {bool Function()? stillWanted, bool forceFresh = false}) async {
     try {
       try {
         if (!await _readEnabled()) {
@@ -290,8 +319,16 @@ class DirectStreamService {
         _recordSkip(track, DirectFailCause.excluded);
         return null;
       }
+      // forceFresh (Ronde 8102, jalur unduh): lewati pengembalian
+      // cache memori — pemanggil membutuhkan URL rakitan BARU
+      // karena URL berjalan mati di tengah pengambilan. Gerbang
+      // (kill-switch/demosi/pengecualian) di atas & di dalam
+      // rantai TETAP berlaku; yang dilewati hanya cache. Hasil
+      // sukses tetap dicatat & mengisi cache seperti biasa.
       final cached = _memoryCache[key];
-      if (cached != null && cached.expiresAt.isAfter(_now().add(const Duration(seconds: 30)))) {
+      if (!forceFresh &&
+          cached != null &&
+          cached.expiresAt.isAfter(_now().add(const Duration(seconds: 30)))) {
         stats.lastPath = 'direct';
         stats.lastAt = _now();
         return cached;
@@ -542,6 +579,12 @@ class DirectStreamService {
         expiresAt: _now().add(Duration(seconds: res.expiresInSeconds - 300)),
         userAgent: kDirectPathUserAgent,
         viaDirectPath: true,
+        itag: pick.itag,
+        codec: codecFromMime(pick.mime),
+        sampleRate: pick.sampleRate,
+        contentLength: pick.contentLength,
+        loudnessDb: res.loudnessDb,
+        perceptualLoudnessDb: res.perceptualLoudnessDb,
       );
       stats.lastItag = pick.itag;
       stats.lastBitrate = pick.bitrate;
@@ -722,6 +765,7 @@ class DirectStreamService {
       _trackExclusions[track.key.toString()] = _now().add(_exclusionTtl);
     }
     _registerHealthFailure();
+    if (directCauseProvesNetwork(cause)) onProvenRejection?.call(track);
   }
 
   String? _lastSkipCause;
