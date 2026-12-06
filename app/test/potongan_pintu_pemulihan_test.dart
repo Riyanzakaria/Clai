@@ -1,5 +1,7 @@
 import 'dart:io';
 
+import 'package:clai/domain/models.dart';
+import 'package:clai/player/audio_handler.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -29,11 +31,12 @@ void main() {
   group('door-cut and auto-stop recovery contracts', () {
     test('both recovery branches account door cuts separately', () {
       for (final branch in [crossfade, gapless]) {
-        expect(branch, contains('if (isDoorCut)'));
-        expect(
-          branch.indexOf('if (isDoorCut)'),
-          lessThan(branch.indexOf('_consecutiveFailures++;')),
-        );
+        final doorStart = branch.indexOf('if (isDoorCut)');
+        final originalFailureStart = branch.indexOf('} else {', doorStart);
+        expect(doorStart, greaterThanOrEqualTo(0));
+        expect(originalFailureStart, greaterThan(doorStart));
+        final doorBlock = branch.substring(doorStart, originalFailureStart);
+        expect(doorBlock, isNot(contains('_consecutiveFailures++;')));
         expect(branch, contains('_consecutiveDoorCuts++;'));
         expect(branch, contains('if (_consecutiveDoorCuts >= 8)'));
       }
@@ -69,6 +72,83 @@ void main() {
       expect(door, contains('capJenis='));
       expect(door, contains('capKunci='));
       expect(handler, contains('bool get networkSuspect'));
+      final networkCap = bodyBetween(
+        'void _noteNetworkCap() {',
+        'void _noteDirectRejected(Track track)',
+      );
+      expect(networkCap, contains('_silentCapKey = null;'));
+      expect(networkCap, contains('_silentCapAt = null;'));
+    });
+
+    test('silent cap is refuted only by sound on its own track', () {
+      final capAt = DateTime(2026, 12, 6, 12);
+      const owner = 'ytmusic:t3';
+      expect(
+        shouldRefuteSilentCapOnSound(
+          lastNetworkRejectAt: capAt,
+          silentCapAt: capAt,
+          silentCapKey: owner,
+          attemptKey: 'ytmusic:t4',
+          currentKey: const TrackKey('ytmusic', 't4'),
+        ),
+        isFalse,
+        reason: 'bunyi t4 tidak boleh menghapus cap senyap milik t3',
+      );
+      expect(
+        shouldRefuteSilentCapOnSound(
+          lastNetworkRejectAt: capAt,
+          silentCapAt: capAt,
+          silentCapKey: owner,
+          attemptKey: owner,
+          currentKey: const TrackKey('ytmusic', 't3'),
+        ),
+        isTrue,
+        reason: 'bunyi t3 menggugurkan cap senyapnya sendiri',
+      );
+      expect(
+        shouldRefuteSilentCapOnSound(
+          lastNetworkRejectAt: capAt.add(const Duration(seconds: 1)),
+          silentCapAt: capAt,
+          silentCapKey: null,
+          attemptKey: owner,
+          currentKey: const TrackKey('ytmusic', 't3'),
+        ),
+        isFalse,
+        reason: 'penolakan asli yang menyusul tetap menjadi cap sesi',
+      );
+      final refute = bodyBetween(
+        'void _refuteSilentCapOnSound(Track cur, DateTime now) {',
+        'bool _shouldCutLadderAtDoor(',
+      );
+      expect(refute, contains('if (!shouldRefuteSilentCapOnSound('));
+      expect(refute, contains('_lastNetworkRejectAt = null;'));
+      expect(
+        refute.indexOf('return;'),
+        lessThan(refute.indexOf('_lastNetworkRejectAt = null;')),
+      );
+    });
+
+    test('gapless probation cut advances the key without autoplaying it', () {
+      final doorStart = gapless.lastIndexOf('if (isDoorCut)');
+      final doorEnd = gapless.indexOf('} else {', doorStart);
+      expect(doorStart, greaterThanOrEqualTo(0));
+      expect(doorEnd, greaterThan(doorStart));
+      final doorBlock = gapless.substring(doorStart, doorEnd);
+      expect(doorBlock, contains('_probationCutPending = true;'));
+      expect(doorBlock, contains('_lastPauseCause = PauseCause.autoStop;'));
+      expect(doorBlock, contains('_playIntentActive = false;'));
+      expect(gapless, contains('await skipToNext();'));
+
+      final skip = bodyBetween(
+        'Future<void> skipToNext() async {',
+        'Future<void> skipToPrevious() async {',
+      );
+      expect(
+        skip,
+        contains('final wasPlaying = resumeAfterSkip ?? _player.playing;'),
+      );
+      expect(skip, contains('autoplay: wasPlaying'));
+      expect(skip, contains('userCommand: true'));
     });
 
     test('auto-stop probation is bounded and refill is locked while stopped', () {

@@ -273,8 +273,31 @@ void main() {
         expect(lines[i + 1], contains('_playIntentActive = false;'),
             reason: 'baris ${i + 1}');
       }
-      expect(checked, 4); // system, user, autoStop x2
+      expect(
+        checked,
+        7, // system/user, autoStop x2, potong-run x1, probation x2
+      );
       expect(src, contains('_playIntentActive = true;'));
+      final stopStart = src.indexOf(
+        'Future<void> _stopAfterDoorCutRun(String jalur) async {',
+      );
+      final recoveryStart =
+          src.indexOf('Future<void> _recoverFromPlayerError(Object e) async');
+      expect(stopStart, greaterThanOrEqualTo(0));
+      expect(recoveryStart, greaterThan(stopStart));
+      final stopAfterCuts = src.substring(stopStart, recoveryStart);
+      expect(stopAfterCuts, contains('_lastPauseCause = PauseCause.autoStop;'));
+      expect(stopAfterCuts, contains('_playIntentActive = false;'));
+      for (final doorStart in [
+        src.indexOf('if (isDoorCut)', recoveryStart),
+        src.lastIndexOf('if (isDoorCut)'),
+      ]) {
+        final branchEnd = src.indexOf('} else {', doorStart);
+        final probation = src.substring(doorStart, branchEnd);
+        expect(probation, contains('if (probationAttempt)'));
+        expect(probation, contains('_lastPauseCause = PauseCause.autoStop;'));
+        expect(probation, contains('_playIntentActive = false;'));
+      }
     });
 
     test('C1: cap jaringan di pembungkus + onRungFailed', () {
@@ -507,8 +530,8 @@ void main() {
       return handlerSrc.substring(start, end);
     }
 
-    test('niat dinyalakan tepat di dua titik', () {
-      expect('_playIntentActive = true;'.allMatches(handlerSrc).length, 2);
+    test('niat dinyalakan di dua titik biasa dan satu percobaan terkunci', () {
+      expect('_playIntentActive = true;'.allMatches(handlerSrc).length, 3);
       final noteStart = handlerSrc.indexOf('void _notePlayIntent()');
       final resetStart =
           handlerSrc.indexOf('void _resetFailuresOnCommittedKey(', noteStart);
@@ -522,6 +545,22 @@ void main() {
       final intentIdx = win.indexOf('_playIntentActive = true;');
       expect(commitIdx, greaterThan(0));
       expect(intentIdx, greaterThan(commitIdx));
+      final probationStart = handlerSrc.indexOf(
+        'Future<void> _driveAutoStopProbation() async {',
+      );
+      final probationEnd = handlerSrc.indexOf(
+        'void _scheduleRefillRetry()',
+        probationStart,
+      );
+      final probation =
+          handlerSrc.substring(probationStart, probationEnd);
+      expect(probation, contains('_lastPauseCause != PauseCause.autoStop'));
+      expect(probation, contains('_probationAttempts >= 3'));
+      expect(
+        '_playIntentActive = true;'.allMatches(probation).length,
+        1,
+        reason: 'satu-satunya titik ketiga berada di pengemudi auto-stop',
+      );
     });
 
     test('gerbang penyalaan kembali: autoStop + kunci trek berjalan', () {

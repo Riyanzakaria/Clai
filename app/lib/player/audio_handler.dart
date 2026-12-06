@@ -155,6 +155,19 @@ bool isNetworkSuspectAt({
   return now.difference(lastRejectAt) <= const Duration(seconds: 60);
 }
 
+bool shouldRefuteSilentCapOnSound({
+  required DateTime? lastNetworkRejectAt,
+  required DateTime? silentCapAt,
+  required String? silentCapKey,
+  required String attemptKey,
+  required TrackKey currentKey,
+}) =>
+    lastNetworkRejectAt != null &&
+    lastNetworkRejectAt == silentCapAt &&
+    silentCapKey != null &&
+    silentCapKey == attemptKey &&
+    silentCapKey == currentKey.toString();
+
 /// Penyimpan FIFO penanda target skip gapless (berbatas 32 entri, umur < 5 dtk)
 /// agar rentetan skip cepat tidak menimpa penanda lebih awal.
 class SkipTargetMarks {
@@ -2763,20 +2776,25 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
 
   /// Ronde Fase Tangga (8116, T3): bila upaya yang sempat menerbitkan cap
   /// senyap akhirnya berbunyi, gugurkan cap senyap itu agar sisa jendela
-  /// 60 dtk tidak menghukum trek berikutnya; provenans selalu dibersihkan.
+  /// 60 dtk tidak menghukum trek berikutnya.
   void _refuteSilentCapOnSound(Track cur, DateTime now) {
-    if (_silentCapAt != null &&
-        _lastNetworkRejectAt == _silentCapAt &&
-        _silentCapKey == _attemptClock.key) {
-      _lastNetworkRejectAt = null;
-      final ageSec = _attemptClock.age(now)?.inSeconds ?? 0;
-      Observability.instance.log(
-        'cap-senyap-gugur',
-        '"${cur.title}" berbunyi pada umur upaya $ageSec dtk — cap senyap digugurkan',
-      );
+    if (!shouldRefuteSilentCapOnSound(
+      lastNetworkRejectAt: _lastNetworkRejectAt,
+      silentCapAt: _silentCapAt,
+      silentCapKey: _silentCapKey,
+      attemptKey: _attemptClock.key,
+      currentKey: cur.key,
+    )) {
+      return;
     }
+    _lastNetworkRejectAt = null;
     _silentCapKey = null;
     _silentCapAt = null;
+    final ageSec = _attemptClock.age(now)?.inSeconds ?? 0;
+    Observability.instance.log(
+      'cap-senyap-gugur',
+      '"${cur.title}" berbunyi pada umur upaya $ageSec dtk — cap senyap digugurkan',
+    );
   }
 
   /// Ronde Fase Tangga (8116, T5): gerbang potong pintu tangga — hanya
