@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:just_audio_platform_interface/just_audio_platform_interface.dart';
 
 import 'package:clai/app.dart';
 import 'package:clai/data/app_db.dart';
@@ -423,6 +424,7 @@ void main() {
     late AppDb db;
     late ClaiAudioHandler handler;
     late Directory dir;
+    late JustAudioPlatform originalAudioPlatform;
 
     setUp(() async {
       dir = await Directory.systemTemp.createTemp('acak8075');
@@ -443,6 +445,8 @@ void main() {
       );
       db = AppDb();
       await db.openAt('${dir.path}/t.db');
+      originalAudioPlatform = JustAudioPlatform.instance;
+      JustAudioPlatform.instance = _FakeJustAudioPlatform();
       handler = ClaiAudioHandler(
         db: db,
         provider: _FakeProvider(),
@@ -453,6 +457,7 @@ void main() {
 
     tearDown(() async {
       await db.close();
+      JustAudioPlatform.instance = originalAudioPlatform;
       if (await dir.exists()) await dir.delete(recursive: true);
     });
 
@@ -637,6 +642,178 @@ void main() {
       });
     });
   });
+}
+
+class _FakeJustAudioPlatform extends JustAudioPlatform {
+  @override
+  Future<AudioPlayerPlatform> init(InitRequest request) async =>
+      _FakeAudioPlayerPlatform(request.id);
+
+  @override
+  Future<DisposePlayerResponse> disposePlayer(
+    DisposePlayerRequest request,
+  ) async =>
+      DisposePlayerResponse();
+
+  @override
+  Future<DisposeAllPlayersResponse> disposeAllPlayers(
+    DisposeAllPlayersRequest request,
+  ) async =>
+      DisposeAllPlayersResponse();
+}
+
+class _FakeAudioPlayerPlatform extends AudioPlayerPlatform {
+  _FakeAudioPlayerPlatform(super.id);
+
+  @override
+  Stream<PlaybackEventMessage> get playbackEventMessageStream =>
+      const Stream<PlaybackEventMessage>.empty();
+
+  @override
+  Stream<PlayerDataMessage> get playerDataMessageStream =>
+      const Stream<PlayerDataMessage>.empty();
+
+  @override
+  Future<LoadResponse> load(LoadRequest request) async =>
+      LoadResponse(duration: const Duration(minutes: 3));
+
+  @override
+  Future<PlayResponse> play(PlayRequest request) async => PlayResponse();
+
+  @override
+  Future<PauseResponse> pause(PauseRequest request) async => PauseResponse();
+
+  @override
+  Future<SetVolumeResponse> setVolume(SetVolumeRequest request) async =>
+      SetVolumeResponse();
+
+  @override
+  Future<SetSpeedResponse> setSpeed(SetSpeedRequest request) async =>
+      SetSpeedResponse();
+
+  @override
+  Future<SetPitchResponse> setPitch(SetPitchRequest request) async =>
+      SetPitchResponse();
+
+  @override
+  Future<SetSkipSilenceResponse> setSkipSilence(
+    SetSkipSilenceRequest request,
+  ) async =>
+      SetSkipSilenceResponse();
+
+  @override
+  Future<SetLoopModeResponse> setLoopMode(SetLoopModeRequest request) async =>
+      SetLoopModeResponse();
+
+  @override
+  Future<SetShuffleModeResponse> setShuffleMode(
+    SetShuffleModeRequest request,
+  ) async =>
+      SetShuffleModeResponse();
+
+  @override
+  Future<SetShuffleOrderResponse> setShuffleOrder(
+    SetShuffleOrderRequest request,
+  ) async =>
+      SetShuffleOrderResponse();
+
+  @override
+  Future<SetAutomaticallyWaitsToMinimizeStallingResponse>
+      setAutomaticallyWaitsToMinimizeStalling(
+    SetAutomaticallyWaitsToMinimizeStallingRequest request,
+  ) async =>
+          SetAutomaticallyWaitsToMinimizeStallingResponse();
+
+  @override
+  Future<SetCanUseNetworkResourcesForLiveStreamingWhilePausedResponse>
+      setCanUseNetworkResourcesForLiveStreamingWhilePaused(
+    SetCanUseNetworkResourcesForLiveStreamingWhilePausedRequest request,
+  ) async =>
+          SetCanUseNetworkResourcesForLiveStreamingWhilePausedResponse();
+
+  @override
+  Future<SetPreferredPeakBitRateResponse> setPreferredPeakBitRate(
+    SetPreferredPeakBitRateRequest request,
+  ) async =>
+      SetPreferredPeakBitRateResponse();
+
+  @override
+  Future<SetAllowsExternalPlaybackResponse> setAllowsExternalPlayback(
+    SetAllowsExternalPlaybackRequest request,
+  ) async =>
+      SetAllowsExternalPlaybackResponse();
+
+  @override
+  Future<SeekResponse> seek(SeekRequest request) async => SeekResponse();
+
+  @override
+  Future<SetAndroidAudioAttributesResponse> setAndroidAudioAttributes(
+    SetAndroidAudioAttributesRequest request,
+  ) async =>
+      SetAndroidAudioAttributesResponse();
+
+  @override
+  Future<DisposeResponse> dispose(DisposeRequest request) async =>
+      DisposeResponse();
+
+  @override
+  Future<ConcatenatingInsertAllResponse> concatenatingInsertAll(
+    ConcatenatingInsertAllRequest request,
+  ) async =>
+      ConcatenatingInsertAllResponse();
+
+  @override
+  Future<ConcatenatingRemoveRangeResponse> concatenatingRemoveRange(
+    ConcatenatingRemoveRangeRequest request,
+  ) async =>
+      ConcatenatingRemoveRangeResponse();
+
+  @override
+  Future<ConcatenatingMoveResponse> concatenatingMove(
+    ConcatenatingMoveRequest request,
+  ) async =>
+      ConcatenatingMoveResponse();
+
+  @override
+  Future<AudioEffectSetEnabledResponse> audioEffectSetEnabled(
+    AudioEffectSetEnabledRequest request,
+  ) async =>
+      AudioEffectSetEnabledResponse();
+
+  @override
+  Future<AndroidLoudnessEnhancerSetTargetGainResponse>
+      androidLoudnessEnhancerSetTargetGain(
+    AndroidLoudnessEnhancerSetTargetGainRequest request,
+  ) async =>
+          AndroidLoudnessEnhancerSetTargetGainResponse();
+
+  @override
+  Future<AndroidEqualizerGetParametersResponse> androidEqualizerGetParameters(
+    AndroidEqualizerGetParametersRequest request,
+  ) async =>
+      AndroidEqualizerGetParametersResponse(
+        parameters: AndroidEqualizerParametersMessage(
+          minDecibels: 0,
+          maxDecibels: 0,
+          bands: const [],
+        ),
+      );
+
+  @override
+  Future<AndroidEqualizerBandSetGainResponse> androidEqualizerBandSetGain(
+    AndroidEqualizerBandSetGainRequest request,
+  ) async =>
+      AndroidEqualizerBandSetGainResponse();
+
+  @override
+  Future<SetWebCrossOriginResponse> setWebCrossOrigin(
+    SetWebCrossOriginRequest request,
+  ) async =>
+      SetWebCrossOriginResponse();
+
+  @override
+  Future<SetWebSinkIdResponse> setWebSinkId(SetWebSinkIdRequest request) async =>
+      SetWebSinkIdResponse();
 }
 
 class _FakeProvider implements MusicProvider {
