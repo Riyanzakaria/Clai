@@ -2550,6 +2550,11 @@ class AppLocalizationsId extends AppLocalizations {
   }
 
   @override
+  String shuffleCardSmartProgress(int done, int total) {
+    return 'Acak Cerdas · $done dari $total sudah diputar dalam siklus ini';
+  }
+
+  @override
   String get shuffleReshuffle => 'Acak ulang';
 
   @override

@@ -2548,6 +2548,11 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
+  String shuffleCardSmartProgress(int done, int total) {
+    return 'Smart Shuffle · $done of $total played in this cycle';
+  }
+
+  @override
   String get shuffleReshuffle => 'Shuffle again';
 
   @override

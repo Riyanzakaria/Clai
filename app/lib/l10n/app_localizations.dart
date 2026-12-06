@@ -4466,6 +4466,12 @@ abstract class AppLocalizations {
   /// **'{done} dari {total} sudah diputar dalam siklus ini'**
   String shuffleCycleProgress(int done, int total);
 
+  /// No description provided for @shuffleCardSmartProgress.
+  ///
+  /// In id, this message translates to:
+  /// **'Acak Cerdas · {done} dari {total} sudah diputar dalam siklus ini'**
+  String shuffleCardSmartProgress(int done, int total);
+
   /// No description provided for @shuffleReshuffle.
   ///
   /// In id, this message translates to:
