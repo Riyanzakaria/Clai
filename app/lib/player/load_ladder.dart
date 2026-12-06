@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:just_audio/just_audio.dart';
 
 import '../domain/models.dart';
+import 'loading_watchdog.dart';
 import 'resolving_audio_source.dart';
 
 /// Tangga strategi muat (v4.2) — jawaban atas vonis Diagnostik Putar v4.1 di perangkat.
@@ -438,7 +439,10 @@ class LoadLadder {
     switch (rung) {
       case rungAdaptiveUri:
         try {
-          final info = await resolveAdaptive(t, stillWanted: stillWanted);
+          final resolving = resolveAdaptive(t, stillWanted: stillWanted);
+          final info = await (strict
+              ? resolving
+              : resolving.timeout(LoadingWatchdog.suspectThreshold));
           onChildFormat?.call(info);
           return AudioSource.uri(Uri.parse(info.url),
               headers: headersFor(info), tag: tagFor(t));
@@ -451,7 +455,10 @@ class LoadLadder {
         StreamInfo? info;
         Object? muxError;
         try {
-          info = await resolveMuxed(t);
+          final resolving = resolveMuxed(t);
+          info = await (strict
+              ? resolving
+              : resolving.timeout(LoadingWatchdog.suspectThreshold));
         } catch (e) {
           muxError = e;
         }

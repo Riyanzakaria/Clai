@@ -155,6 +155,19 @@ bool isNetworkSuspectAt({
   return now.difference(lastRejectAt) <= const Duration(seconds: 60);
 }
 
+bool shouldRefuteSilentCapOnSound({
+  required DateTime? lastNetworkRejectAt,
+  required DateTime? silentCapAt,
+  required String? silentCapKey,
+  required String attemptKey,
+  required TrackKey currentKey,
+}) =>
+    lastNetworkRejectAt != null &&
+    lastNetworkRejectAt == silentCapAt &&
+    silentCapKey != null &&
+    silentCapKey == attemptKey &&
+    silentCapKey == currentKey.toString();
+
 /// Penyimpan FIFO penanda target skip gapless (berbatas 32 entri, umur < 5 dtk)
 /// agar rentetan skip cepat tidak menimpa penanda lebih awal.
 class SkipTargetMarks {
@@ -2485,6 +2498,13 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   // potret jendela karena fullQueue bergeser saat seksi terkonsumsi.)
 
   int _consecutiveFailures = 0;
+  int _consecutiveDoorCuts = 0;
+  DateTime? _autoStopAt;
+  int _probationAttempts = 0;
+  DateTime? _probationLastAt;
+  bool _probationActive = false;
+  String? _probationCandidateKey;
+  bool _probationCutPending = false;
 
   /// Ronde 8092 D2 (R8a): sebab jeda terakhir — ditulis di setiap
   /// pintu jeda (pause()=user, _pauseFromSystem()=system, cabang
@@ -2525,6 +2545,13 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     _playIntentActive = true;
     _lastIntentStampAt = DateTime.now();
     _consecutiveFailures = 0;
+    _consecutiveDoorCuts = 0;
+    _autoStopAt = null;
+    _probationAttempts = 0;
+    _probationLastAt = null;
+    _probationActive = false;
+    _probationCandidateKey = null;
+    _probationCutPending = false;
   }
 
   /// Ronde 8092 D2 (R7d): reset terpusat penghitung gagal beruntun
@@ -2538,6 +2565,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     if (_recovering) _recoverySuccessKey = key;
     if (_lastCommittedSourceKey != key) {
       _consecutiveFailures = 0;
+      _consecutiveDoorCuts = 0;
     }
     _lastCommittedSourceKey = key;
     if (engine.current?.key.toString() == key) {
@@ -2550,6 +2578,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     // bantahannya. Ronde B-19: stempel niat ikut disegarkan di sini
     // agar cap lama pra-berhenti-otomatis tidak memicu potong pintu.
     if (_lastPauseCause == PauseCause.autoStop &&
+        !_probationCutPending &&
         key == engine.current?.key.toString()) {
       _lastPauseCause = PauseCause.none;
       _playIntentActive = true;
@@ -2560,6 +2589,15 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
             'niat putar dan stempel niat dipulihkan',
       );
     }
+    if (_probationActive &&
+        key == _probationCandidateKey &&
+        key == engine.current?.key.toString()) {
+      _probationAttempts = 0;
+      _probationLastAt = null;
+      _probationActive = false;
+      _probationCandidateKey = null;
+    }
+    if (_probationCutPending) _probationCutPending = false;
   }
   final Map<String, int> _urlAttempts = {};
   final Map<String, int> _ladderAdvances = {};
@@ -2738,20 +2776,25 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
 
   /// Ronde Fase Tangga (8116, T3): bila upaya yang sempat menerbitkan cap
   /// senyap akhirnya berbunyi, gugurkan cap senyap itu agar sisa jendela
-  /// 60 dtk tidak menghukum trek berikutnya; provenans selalu dibersihkan.
+  /// 60 dtk tidak menghukum trek berikutnya.
   void _refuteSilentCapOnSound(Track cur, DateTime now) {
-    if (_silentCapAt != null &&
-        _lastNetworkRejectAt == _silentCapAt &&
-        _silentCapKey == _attemptClock.key) {
-      _lastNetworkRejectAt = null;
-      final ageSec = _attemptClock.age(now)?.inSeconds ?? 0;
-      Observability.instance.log(
-        'cap-senyap-gugur',
-        '"${cur.title}" berbunyi pada umur upaya $ageSec dtk — cap senyap digugurkan',
-      );
+    if (!shouldRefuteSilentCapOnSound(
+      lastNetworkRejectAt: _lastNetworkRejectAt,
+      silentCapAt: _silentCapAt,
+      silentCapKey: _silentCapKey,
+      attemptKey: _attemptClock.key,
+      currentKey: cur.key,
+    )) {
+      return;
     }
+    _lastNetworkRejectAt = null;
     _silentCapKey = null;
     _silentCapAt = null;
+    final ageSec = _attemptClock.age(now)?.inSeconds ?? 0;
+    Observability.instance.log(
+      'cap-senyap-gugur',
+      '"${cur.title}" berbunyi pada umur upaya $ageSec dtk — cap senyap digugurkan',
+    );
   }
 
   /// Ronde Fase Tangga (8116, T5): gerbang potong pintu tangga — hanya
@@ -2770,7 +2813,19 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     // salah terlihat dari bukti.
     final capAt = _lastNetworkRejectAt;
     final intentAt = _lastIntentStampAt;
-    final suspect = networkSuspect;
+    final capIsSilent = capAt != null &&
+        capAt == _silentCapAt &&
+        _silentCapKey != null;
+    final capIsOriginal = capAt != null && _silentCapKey == null;
+    final subjectSuspect = capAt != null &&
+        isNetworkSuspectAt(
+          lastRejectAt: capAt,
+          offlinePlayable: isOfflinePlayable(subject),
+          now: DateTime.now(),
+        );
+    final doorSuspect = subjectSuspect &&
+        (capIsOriginal ||
+            (capIsSilent && _silentCapKey == subject.key.toString()));
     final capAfterIntent =
         capAt != null && intentAt != null && capAt.isAfter(intentAt);
     final isCurrent = subject.key == engine.current?.key;
@@ -2778,7 +2833,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         _lastCommittedSourceKey == subject.key.toString();
     final cut = honorDoor &&
         _playIntentActive &&
-        suspect &&
+        doorSuspect &&
         capAfterIntent &&
         isCurrent &&
         !sounding;
@@ -2787,7 +2842,10 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       Observability.instance.log(
         'pintu-ditolak',
         'via=$via honor=$honorDoor niat=$_playIntentActive '
-            'suspect=$suspect capUmur=${now.difference(capAt).inSeconds}dtk '
+            'suspect=$doorSuspect '
+            'capJenis=${capIsSilent ? 'senyap' : 'asli'} '
+            'capKunci=${capIsSilent ? _silentCapKey : '-'} '
+            'capUmur=${now.difference(capAt).inSeconds}dtk '
             'capSesudahNiat=$capAfterIntent '
             'stempelNiat=${intentAt?.toIso8601String() ?? '-'} '
             'cap=${capAt.toIso8601String()} '
@@ -3711,6 +3769,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     // karena needsAutoplayRefill false begitu sambungan cukup.
     _watchdogTimer = Timer.periodic(const Duration(seconds: 20), (_) {
       if (!_refilling && engine.needsAutoplayRefill) unawaited(_maybeRefill());
+      unawaited(_driveAutoStopProbation());
       unawaited(_proactiveRefresh());
     });
     await _restoreSession();
@@ -4441,6 +4500,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         _stampTrackStarted(t.key);
         _lastPosition = Duration.zero;
         _consecutiveFailures = 0;
+        _consecutiveDoorCuts = 0;
         _lastCommittedSourceKey = t.key.toString();
         _lastCommittedTrack = t;
         _urlAttempts.remove(t.key.toString());
@@ -4477,6 +4537,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       _stampTrackStarted(t.key);
       _lastPosition = Duration.zero;
       _consecutiveFailures = 0;
+      _consecutiveDoorCuts = 0;
       _lastCommittedSourceKey = t.key.toString();
       _lastCommittedTrack = t;
       _urlAttempts.remove(t.key.toString());
@@ -4599,6 +4660,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   /// dilaporkan "tidak ada di mana pun". Kegagalan juga dicoba ulang otomatis
   /// sekali sesudah 25 dtk selama antrean masih membutuhkannya.
   Future<void> _maybeRefill({bool force = false}) async {
+    if (_lastPauseCause == PauseCause.autoStop && !force) return;
     if (_refilling) {
       // v4.4.2: permintaan yang datang saat isi ulang lain berjalan TIDAK
       // boleh hilang — dulu ia gugur diam-diam, dan bila yang berjalan itu
@@ -4728,6 +4790,95 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
           unawaited(_maybeRefill());
         }
       }
+    }
+  }
+
+  Future<void> _driveAutoStopProbation() async {
+    if (_lastPauseCause != PauseCause.autoStop ||
+        _probationActive ||
+        _probationAttempts >= 3) {
+      return;
+    }
+    const cooldowns = [
+      Duration(seconds: 30),
+      Duration(seconds: 120),
+      Duration(seconds: 120),
+    ];
+    final autoStopAt = _autoStopAt;
+    if (autoStopAt == null) return;
+    final lastAt = _probationLastAt;
+    final coolingFrom =
+        lastAt != null && lastAt.isAfter(autoStopAt) ? lastAt : autoStopAt;
+    final now = DateTime.now();
+    if (now.difference(coolingFrom) < cooldowns[_probationAttempts]) return;
+
+    if (engine.effectiveQueue.isEmpty) {
+      await _maybeRefill(force: true);
+      if (_lastPauseCause != PauseCause.autoStop ||
+          _probationAttempts >= 3 ||
+          engine.effectiveQueue.isEmpty) {
+        return;
+      }
+    }
+
+    final previous = engine.current;
+    final candidate = engine.effectiveQueue.isNotEmpty
+        ? engine.takeNextForCrossfade(manualSkip: true)
+        : engine.current;
+    if (candidate == null) return;
+    if (previous != null && previous.key != candidate.key) {
+      _closeTrackEvent(previous, completed: false);
+      _tailMutVersion++;
+      mediaItem.add(_toMediaItem(candidate));
+      _emitQueue();
+    }
+
+    final attemptAt = DateTime.now();
+    _probationAttempts++;
+    _probationLastAt = attemptAt;
+    _probationActive = true;
+    _probationCandidateKey = candidate.key.toString();
+    _probationCutPending = false;
+    _playIntentActive = true;
+    _lastIntentStampAt = attemptAt;
+    Observability.instance.log(
+      'percobaan-pulih-otomatis',
+      'upaya=$_probationAttempts kunci=${candidate.key} '
+          'jalur=${_xfMode ? 'crossfade' : 'gapless'}',
+    );
+
+    if (_xfMode) {
+      try {
+        await _xfPlayCurrent(candidate, gen: null);
+      } catch (e) {
+        await _onPlayerError(
+          _AttributedError(
+            e,
+            trackKey: candidate.key.toString(),
+            gen: null,
+          ),
+        );
+      }
+      return;
+    }
+
+    final built = await _buildOrNotify(
+      fromFullIndex: engine.fullIndexOf(candidate.key),
+      autoplay: true,
+      what: '"${candidate.title}"',
+      gen: null,
+    );
+    if (!built &&
+        _probationActive &&
+        !_recovering &&
+        !_recoveryPending) {
+      await _onPlayerError(
+        _AttributedError(
+          StateError('pembangunan percobaan pemulihan gagal'),
+          trackKey: candidate.key.toString(),
+          gen: null,
+        ),
+      );
     }
   }
 
@@ -5158,6 +5309,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   }) async {
     // Ronde Bedah Sesi + Change 4: pemain + generasi DISEMATKAN
     // di pintu masuk sebelum gerbang pintu maupun await pertama.
+    final suppressProbationCutPlayback = _probationCutPending;
     final player = _activePlayer;
     final pinnedGen = _playGen;
     bool superseded() =>
@@ -5279,12 +5431,14 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     );
     await _applyVolume();
     if (superseded()) return; // ketukan lebih baru tiba saat memasang
-    unawaited(
-      _activePlayer.play().catchError((Object e, StackTrace st) {
-        if (isInterruptionError(e)) return;
-        Observability.instance.log('putar-gagal', describeError(e, st));
-      }),
-    );
+    if (!suppressProbationCutPlayback) {
+      unawaited(
+        _activePlayer.play().catchError((Object e, StackTrace st) {
+          if (isInterruptionError(e)) return;
+          Observability.instance.log('putar-gagal', describeError(e, st));
+        }),
+      );
+    }
     // Ronde 8103 (C2): trek ini yang berbunyi di jalur crossfade —
     // nilai ulang suara Visualizer-normalisasi untuk provider-nya.
     _refreshNormalizationVisWant();
@@ -5645,6 +5799,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     _stampTrackStarted(next.key);
     _lastPosition = Duration.zero;
     _consecutiveFailures = 0;
+    _consecutiveDoorCuts = 0;
     _lastCommittedSourceKey = next.key.toString();
     _lastCommittedTrack = next;
     _urlAttempts.remove(next.key.toString());
@@ -5712,6 +5867,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     _stampTrackStarted(next.key);
     _lastPosition = Duration.zero;
     _consecutiveFailures = 0;
+    _consecutiveDoorCuts = 0;
     _lastCommittedSourceKey = next.key.toString();
     _lastCommittedTrack = next;
     _urlAttempts.remove(next.key.toString());
@@ -7808,6 +7964,25 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     );
   }
 
+  Future<void> _stopAfterDoorCutRun(String jalur) async {
+    _recoveryPending = false;
+    _lastPauseCause = PauseCause.autoStop;
+    _playIntentActive = false;
+    _autoStopAt = DateTime.now();
+    _probationActive = false;
+    _probationCandidateKey = null;
+    _probationCutPending = false;
+    Observability.instance.log(
+      'berhenti-otomatis',
+      'sebab=potong-beruntun potongan=$_consecutiveDoorCuts '
+          'asli=$_consecutiveFailures jalur=$jalur',
+    );
+    notices.add(l10n.noticeAutoStop);
+    await _activePlayer.stop();
+    _consecutiveFailures = 0;
+    _consecutiveDoorCuts = 0;
+  }
+
   Future<void> _recoverFromPlayerError(Object e) async {
     // v4.3: galat interupsi (muat disela) bukan kegagalan putar — diamkan.
     if (isInterruptionError(e)) return;
@@ -7824,7 +7999,9 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       return;
     }
     final recoveryGen = _playGen;
-    GateMetrics.instance.recordFailure();
+    final isDoorCut = attr?.isDoorCut ?? false;
+    final probationAttempt = _probationActive;
+    if (!isDoorCut) GateMetrics.instance.recordFailure();
     if (_xfMode) {
       Observability.instance.log(
         'player-error-xf',
@@ -7848,22 +8025,41 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         }
       }
       if (cur.key != engine.current?.key || recoveryGen != _playGen) return;
-      if (suspectHonored) _honorSuspectRecovery(cur, jalur: 'crossfade');
-      _consecutiveFailures++;
-      notices.add(l10n.noticeSkippedUnplayable(cur.title));
-      if (_consecutiveFailures >= 3) {
-        _recoveryPending = false;
-        _lastPauseCause = PauseCause.autoStop;
-        _playIntentActive = false;
-        Observability.instance.log(
-          'berhenti-otomatis',
-          'gagalBeruntun=$_consecutiveFailures trek="${cur.title}" '
-              'kunci=${cur.key} jalur=crossfade',
-        );
-        notices.add(l10n.noticeAutoStop);
-        await _activePlayer.stop();
-        _consecutiveFailures = 0;
-        return;
+      if (isDoorCut) {
+        _consecutiveDoorCuts++;
+        if (probationAttempt) {
+          _probationActive = false;
+          _probationCandidateKey = null;
+          _lastPauseCause = PauseCause.autoStop;
+          _playIntentActive = false;
+          _probationCutPending = true;
+        }
+        if (_consecutiveDoorCuts >= 8) {
+          await _stopAfterDoorCutRun('crossfade');
+          return;
+        }
+      } else {
+        if (suspectHonored) _honorSuspectRecovery(cur, jalur: 'crossfade');
+        _consecutiveFailures++;
+        notices.add(l10n.noticeSkippedUnplayable(cur.title));
+        if (_consecutiveFailures >= 3 || probationAttempt) {
+          _recoveryPending = false;
+          _lastPauseCause = PauseCause.autoStop;
+          _playIntentActive = false;
+          _autoStopAt = DateTime.now();
+          _probationActive = false;
+          _probationCandidateKey = null;
+          Observability.instance.log(
+            'berhenti-otomatis',
+            'gagalBeruntun=$_consecutiveFailures trek="${cur.title}" '
+                'kunci=${cur.key} jalur=crossfade',
+          );
+          notices.add(l10n.noticeAutoStop);
+          await _activePlayer.stop();
+          _consecutiveFailures = 0;
+          _consecutiveDoorCuts = 0;
+          return;
+        }
       }
       await _xfSkipNext();
       return;
@@ -7924,22 +8120,41 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       }
     }
     if (cur.key != engine.current?.key || recoveryGen != _playGen) return;
-    if (suspectHonored) _honorSuspectRecovery(cur, jalur: 'gapless');
-    _consecutiveFailures++;
-    notices.add(l10n.noticeSkippedUnplayable(cur.title));
-    if (_consecutiveFailures >= 3) {
-      _recoveryPending = false;
-      _lastPauseCause = PauseCause.autoStop;
-      _playIntentActive = false;
-      Observability.instance.log(
-        'berhenti-otomatis',
-        'gagalBeruntun=$_consecutiveFailures trek="${cur.title}" '
-            'kunci=${cur.key} jalur=gapless',
-      );
-      notices.add(l10n.noticeAutoStop);
-      await _player.stop();
-      _consecutiveFailures = 0;
-      return;
+    if (isDoorCut) {
+      _consecutiveDoorCuts++;
+      if (probationAttempt) {
+        _probationActive = false;
+        _probationCandidateKey = null;
+        _lastPauseCause = PauseCause.autoStop;
+        _playIntentActive = false;
+        _probationCutPending = true;
+      }
+      if (_consecutiveDoorCuts >= 8) {
+        await _stopAfterDoorCutRun('gapless');
+        return;
+      }
+    } else {
+      if (suspectHonored) _honorSuspectRecovery(cur, jalur: 'gapless');
+      _consecutiveFailures++;
+      notices.add(l10n.noticeSkippedUnplayable(cur.title));
+      if (_consecutiveFailures >= 3 || probationAttempt) {
+        _recoveryPending = false;
+        _lastPauseCause = PauseCause.autoStop;
+        _playIntentActive = false;
+        _autoStopAt = DateTime.now();
+        _probationActive = false;
+        _probationCandidateKey = null;
+        Observability.instance.log(
+          'berhenti-otomatis',
+          'gagalBeruntun=$_consecutiveFailures trek="${cur.title}" '
+              'kunci=${cur.key} jalur=gapless',
+        );
+        notices.add(l10n.noticeAutoStop);
+        await _player.stop();
+        _consecutiveFailures = 0;
+        _consecutiveDoorCuts = 0;
+        return;
+      }
     }
     await skipToNext();
   }
