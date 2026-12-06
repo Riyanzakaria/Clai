@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:clai/domain/models.dart';
 import 'package:clai/player/load_ladder.dart';
 import 'package:clai/player/resolving_audio_source.dart';
@@ -120,6 +122,14 @@ void main() {
       expect(src, isA<ResolvingAudioSource>());
     });
 
+    test('anak adaptif URI longgar: resolusi menggantung dibatasi lalu proxy', () async {
+      final pending = Completer<StreamInfo>();
+      final l = ladder(adaptive: (t) => pending.future);
+      final src = await l.childFor(track, LoadLadder.rungAdaptiveUri);
+      expect(src, isA<ResolvingAudioSource>());
+      pending.complete(info('https://contoh/terlambat'));
+    });
+
     test('anak muxed: URI muxed dengan header yang sama', () async {
       final src = await ladder().childFor(track, LoadLadder.rungMuxedUri, strict: true);
       final uri = src as UriAudioSource;
@@ -134,6 +144,14 @@ void main() {
       await expectLater(
           l.childFor(track, LoadLadder.rungMuxedUri, strict: true), throwsStateError);
       expect(await l.childFor(track, LoadLadder.rungMuxedUri), isA<ResolvingAudioSource>());
+    });
+
+    test('anak muxed longgar: resolusi menggantung dibatasi lalu proxy', () async {
+      final pending = Completer<StreamInfo?>();
+      final l = ladder(muxed: (t) => pending.future);
+      final src = await l.childFor(track, LoadLadder.rungMuxedUri);
+      expect(src, isA<ResolvingAudioSource>());
+      pending.complete(info('https://contoh/terlambat'));
     });
 
     test('anak proxy adaptif: selalu proxy', () async {
