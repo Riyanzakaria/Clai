@@ -159,7 +159,7 @@ bool shouldRefuteSilentCapOnSound({
   required DateTime? lastNetworkRejectAt,
   required DateTime? silentCapAt,
   required String? silentCapKey,
-  required String attemptKey,
+  required String? attemptKey,
   required TrackKey currentKey,
 }) =>
     lastNetworkRejectAt != null &&
