@@ -5,7 +5,6 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
-import 'package:just_audio_platform_interface/just_audio_platform_interface.dart';
 
 import 'package:clai/app.dart';
 import 'package:clai/data/app_db.dart';
@@ -424,7 +423,6 @@ void main() {
     late AppDb db;
     late ClaiAudioHandler handler;
     late Directory dir;
-    late JustAudioPlatform originalAudioPlatform;
 
     setUp(() async {
       dir = await Directory.systemTemp.createTemp('acak8075');
@@ -445,8 +443,6 @@ void main() {
       );
       db = AppDb();
       await db.openAt('${dir.path}/t.db');
-      originalAudioPlatform = JustAudioPlatform.instance;
-      JustAudioPlatform.instance = _FakeJustAudioPlatform();
       handler = ClaiAudioHandler(
         db: db,
         provider: _FakeProvider(),
@@ -457,9 +453,20 @@ void main() {
 
     tearDown(() async {
       await db.close();
-      JustAudioPlatform.instance = originalAudioPlatform;
       if (await dir.exists()) await dir.delete(recursive: true);
     });
+
+    void stageUpcomingWithoutPlayback(List<Track> tracks) {
+      handler.engine.playContext(
+        PlayContext(kind: 'playlist', label: 'Uji', tracks: tracks),
+        0,
+      );
+      // Shuffle mutations still exercise the real handler and preference
+      // writes; without a current track tail sync exits before AudioPlayer.load.
+      handler.engine
+        ..current = null
+        ..continuation = List.of(tracks);
+    }
 
     Widget tree() => ProviderScope(
           overrides: [
@@ -502,18 +509,11 @@ void main() {
       await tester.runAsync(() async {
         await db.setPref('playback.shuffle', false);
         await db.setPref('playback.smartShuffle', false);
-        handler.engine.playContext(
-          PlayContext(
-            kind: 'playlist',
-            label: 'Siklus',
-            tracks: [
-              t('cycle-1', artist: 'A'),
-              t('cycle-2', artist: 'B'),
-              t('cycle-3', artist: 'C'),
-            ],
-          ),
-          0,
-        );
+        stageUpcomingWithoutPlayback([
+          t('cycle-1', artist: 'A'),
+          t('cycle-2', artist: 'B'),
+          t('cycle-3', artist: 'C'),
+        ]);
         expect(handler.engine.shuffle, ShuffleMode.off);
 
         await dispatchShuffleTap(handler.engine.shuffle, handler);
@@ -535,14 +535,7 @@ void main() {
 
     testWidgets('kartu Acak menampilkan lencana & progres hanya saat cerdas',
         (tester) async {
-      handler.engine.playContext(
-        PlayContext(
-          kind: 'playlist',
-          label: 'Kartu',
-          tracks: [t('card-1'), t('card-2')],
-        ),
-        0,
-      );
+      stageUpcomingWithoutPlayback([t('card-1'), t('card-2')]);
       await tester.pumpWidget(queueTree());
       await tester.pumpAndSettle();
       final l10n = AppLocalizations.of(
@@ -594,8 +587,7 @@ void main() {
             t('w$i', artist: 'Artis ${i % 4}'),
         ];
         handler.engine.shuffle = ShuffleMode.pure;
-        handler.engine.playContext(
-            PlayContext(kind: 'playlist', label: 'P', tracks: tracks), 0);
+        stageUpcomingWithoutPlayback(tracks);
         await tester.pumpWidget(tree());
         await tester.tap(find.text('buka panel'));
         for (var i = 0; i < 60; i++) {
@@ -642,178 +634,6 @@ void main() {
       });
     });
   });
-}
-
-class _FakeJustAudioPlatform extends JustAudioPlatform {
-  @override
-  Future<AudioPlayerPlatform> init(InitRequest request) async =>
-      _FakeAudioPlayerPlatform(request.id);
-
-  @override
-  Future<DisposePlayerResponse> disposePlayer(
-    DisposePlayerRequest request,
-  ) async =>
-      DisposePlayerResponse();
-
-  @override
-  Future<DisposeAllPlayersResponse> disposeAllPlayers(
-    DisposeAllPlayersRequest request,
-  ) async =>
-      DisposeAllPlayersResponse();
-}
-
-class _FakeAudioPlayerPlatform extends AudioPlayerPlatform {
-  _FakeAudioPlayerPlatform(super.id);
-
-  @override
-  Stream<PlaybackEventMessage> get playbackEventMessageStream =>
-      const Stream<PlaybackEventMessage>.empty();
-
-  @override
-  Stream<PlayerDataMessage> get playerDataMessageStream =>
-      const Stream<PlayerDataMessage>.empty();
-
-  @override
-  Future<LoadResponse> load(LoadRequest request) async =>
-      LoadResponse(duration: const Duration(minutes: 3));
-
-  @override
-  Future<PlayResponse> play(PlayRequest request) async => PlayResponse();
-
-  @override
-  Future<PauseResponse> pause(PauseRequest request) async => PauseResponse();
-
-  @override
-  Future<SetVolumeResponse> setVolume(SetVolumeRequest request) async =>
-      SetVolumeResponse();
-
-  @override
-  Future<SetSpeedResponse> setSpeed(SetSpeedRequest request) async =>
-      SetSpeedResponse();
-
-  @override
-  Future<SetPitchResponse> setPitch(SetPitchRequest request) async =>
-      SetPitchResponse();
-
-  @override
-  Future<SetSkipSilenceResponse> setSkipSilence(
-    SetSkipSilenceRequest request,
-  ) async =>
-      SetSkipSilenceResponse();
-
-  @override
-  Future<SetLoopModeResponse> setLoopMode(SetLoopModeRequest request) async =>
-      SetLoopModeResponse();
-
-  @override
-  Future<SetShuffleModeResponse> setShuffleMode(
-    SetShuffleModeRequest request,
-  ) async =>
-      SetShuffleModeResponse();
-
-  @override
-  Future<SetShuffleOrderResponse> setShuffleOrder(
-    SetShuffleOrderRequest request,
-  ) async =>
-      SetShuffleOrderResponse();
-
-  @override
-  Future<SetAutomaticallyWaitsToMinimizeStallingResponse>
-      setAutomaticallyWaitsToMinimizeStalling(
-    SetAutomaticallyWaitsToMinimizeStallingRequest request,
-  ) async =>
-          SetAutomaticallyWaitsToMinimizeStallingResponse();
-
-  @override
-  Future<SetCanUseNetworkResourcesForLiveStreamingWhilePausedResponse>
-      setCanUseNetworkResourcesForLiveStreamingWhilePaused(
-    SetCanUseNetworkResourcesForLiveStreamingWhilePausedRequest request,
-  ) async =>
-          SetCanUseNetworkResourcesForLiveStreamingWhilePausedResponse();
-
-  @override
-  Future<SetPreferredPeakBitRateResponse> setPreferredPeakBitRate(
-    SetPreferredPeakBitRateRequest request,
-  ) async =>
-      SetPreferredPeakBitRateResponse();
-
-  @override
-  Future<SetAllowsExternalPlaybackResponse> setAllowsExternalPlayback(
-    SetAllowsExternalPlaybackRequest request,
-  ) async =>
-      SetAllowsExternalPlaybackResponse();
-
-  @override
-  Future<SeekResponse> seek(SeekRequest request) async => SeekResponse();
-
-  @override
-  Future<SetAndroidAudioAttributesResponse> setAndroidAudioAttributes(
-    SetAndroidAudioAttributesRequest request,
-  ) async =>
-      SetAndroidAudioAttributesResponse();
-
-  @override
-  Future<DisposeResponse> dispose(DisposeRequest request) async =>
-      DisposeResponse();
-
-  @override
-  Future<ConcatenatingInsertAllResponse> concatenatingInsertAll(
-    ConcatenatingInsertAllRequest request,
-  ) async =>
-      ConcatenatingInsertAllResponse();
-
-  @override
-  Future<ConcatenatingRemoveRangeResponse> concatenatingRemoveRange(
-    ConcatenatingRemoveRangeRequest request,
-  ) async =>
-      ConcatenatingRemoveRangeResponse();
-
-  @override
-  Future<ConcatenatingMoveResponse> concatenatingMove(
-    ConcatenatingMoveRequest request,
-  ) async =>
-      ConcatenatingMoveResponse();
-
-  @override
-  Future<AudioEffectSetEnabledResponse> audioEffectSetEnabled(
-    AudioEffectSetEnabledRequest request,
-  ) async =>
-      AudioEffectSetEnabledResponse();
-
-  @override
-  Future<AndroidLoudnessEnhancerSetTargetGainResponse>
-      androidLoudnessEnhancerSetTargetGain(
-    AndroidLoudnessEnhancerSetTargetGainRequest request,
-  ) async =>
-          AndroidLoudnessEnhancerSetTargetGainResponse();
-
-  @override
-  Future<AndroidEqualizerGetParametersResponse> androidEqualizerGetParameters(
-    AndroidEqualizerGetParametersRequest request,
-  ) async =>
-      AndroidEqualizerGetParametersResponse(
-        parameters: AndroidEqualizerParametersMessage(
-          minDecibels: 0,
-          maxDecibels: 0,
-          bands: const [],
-        ),
-      );
-
-  @override
-  Future<AndroidEqualizerBandSetGainResponse> androidEqualizerBandSetGain(
-    AndroidEqualizerBandSetGainRequest request,
-  ) async =>
-      AndroidEqualizerBandSetGainResponse();
-
-  @override
-  Future<SetWebCrossOriginResponse> setWebCrossOrigin(
-    SetWebCrossOriginRequest request,
-  ) async =>
-      SetWebCrossOriginResponse();
-
-  @override
-  Future<SetWebSinkIdResponse> setWebSinkId(SetWebSinkIdRequest request) async =>
-      SetWebSinkIdResponse();
 }
 
 class _FakeProvider implements MusicProvider {
