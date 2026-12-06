@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -112,13 +114,15 @@ class _FeatureAnnouncementCardState
     _notes = List<String>.of(upd.announceNotes);
   }
 
-  Future<void> _answer() async {
-    await ref.read(updateControllerProvider).dismissAnnouncement();
+  void _answer() {
+    unawaited(ref
+        .read(updateControllerProvider)
+        .dismissAnnouncement(closeImmediately: true));
   }
 
   Future<void> _followCta(AnnounceSurface surface) async {
     final navigator = Navigator.of(context);
-    await _answer();
+    _answer();
     if (!mounted) return;
     navigator.pop();
     switch (surface) {
@@ -190,7 +194,7 @@ class _FeatureAnnouncementCardState
               onPressed: () async {
                 if (topSurface == null) {
                   final navigator = Navigator.of(context);
-                  await _answer();
+                  _answer();
                   navigator.pop();
                 } else {
                   await _followCta(topSurface);
@@ -202,7 +206,7 @@ class _FeatureAnnouncementCardState
             TextButton(
               onPressed: () async {
                 final navigator = Navigator.of(context);
-                await _answer();
+                _answer();
                 navigator.pop();
               },
               child: Text(l.commonLater),
