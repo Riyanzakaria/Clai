@@ -7674,7 +7674,11 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
           await db.setPref('playback.shuffle', false);
           playbackState.add(playbackState.value.copyWith(shuffleMode: mode));
           _emitQueue();
-          await _syncTailAfterMutation('acak mati dari tombol putar');
+          try {
+            await _syncTailAfterMutation('acak mati dari tombol putar');
+          } catch (e) {
+            Observability.instance.log('acak-sinkron-gagal', '$e');
+          }
           return;
         }
         engine.shuffle = ShuffleMode.off;
@@ -7692,7 +7696,13 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
           await db.setPref('playback.shuffle', true);
           playbackState.add(playbackState.value.copyWith(shuffleMode: mode));
           _emitQueue();
-          await _syncTailAfterMutation('acak jujur menyala dari tombol putar');
+          try {
+            await _syncTailAfterMutation(
+              'acak jujur menyala dari tombol putar',
+            );
+          } catch (e) {
+            Observability.instance.log('acak-sinkron-gagal', '$e');
+          }
           return;
         }
       }
