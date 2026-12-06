@@ -59,3 +59,24 @@ class Observability {
     }
   }
 }
+
+Future<T?> withObservedFallback<T>(
+  Future<T> future, {
+  required String kind,
+}) async {
+  try {
+    return await future;
+  } catch (error, stackTrace) {
+    Observability.instance.log(kind, '$error\n$stackTrace');
+    return null;
+  }
+}
+
+void observeCompletion(Future<void> future, {required String kind}) {
+  future.then(
+    (_) {},
+    onError: (Object error, StackTrace stackTrace) {
+      Observability.instance.log(kind, '$error\n$stackTrace');
+    },
+  );
+}

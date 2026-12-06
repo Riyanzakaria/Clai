@@ -96,8 +96,8 @@ class _EqSectionState extends ConsumerState<EqSection> {
             .log('eq-tak-tersedia', 'sesi ${liveIds.first}: $diag');
       }
     }
-    final enabled = await db.pref<bool>('audiofx.enabled') ?? false;
-    final autoEq = await db.pref<bool>('audiofx.auto') ?? false;
+    final enabled = await db.prefOrNull<bool>('audiofx.enabled') ?? false;
+    final autoEq = await db.prefOrNull<bool>('audiofx.auto') ?? false;
     // Ronde C3: kurva efektif trek berbunyi (bila auto menyala) —
     // dinilai segar oleh analyzer (sidik berkas) dan cocok
     // frekuensinya oleh resolver mini di sini untuk tampilan.
@@ -118,9 +118,9 @@ class _EqSectionState extends ConsumerState<EqSection> {
         }
       }
     }
-    final preset = await db.pref<int>('audiofx.preset') ?? -1;
-    _namedPreset = await db.pref<String>('audiofx.namedPreset');
-    final bandsRaw = await db.pref<List>('audiofx.bands');
+    final preset = await db.prefOrNull<int>('audiofx.preset') ?? -1;
+    _namedPreset = await db.prefOrNull<String>('audiofx.namedPreset');
+    final bandsRaw = await db.prefOrNull<List>('audiofx.bands');
     final bands = bandsRaw == null
         ? <int>[]
         : bandsRaw.map((e) => (e as num).toInt()).toList();
@@ -819,7 +819,7 @@ class _NormalizationTileState extends ConsumerState<NormalizationTile> {
   @override
   void initState() {
     super.initState();
-    ref.read(appDbProvider).pref<bool>('playback.normalization').then((n) {
+    ref.read(appDbProvider).prefOrNull<bool>('playback.normalization').then((n) {
       if (mounted && n != null) setState(() => _norm = n);
     });
   }

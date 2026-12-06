@@ -7,6 +7,7 @@ import '../app.dart';
 import '../core/display_text.dart';
 import '../core/tokens.dart';
 import '../services/track_metadata_healer.dart';
+import '../services/observability.dart';
 import '../domain/models.dart';
 import '../domain/taste_mirror.dart';
 import 'glass.dart';
@@ -43,34 +44,38 @@ class _PersonalArtistRailState extends ConsumerState<PersonalArtistRail> {
   }
 
   Future<void> _load() async {
-    final db = ref.read(appDbProvider);
-    final artists = await db.artistPlayCounts(limit: 5);
-    String? top;
-    var plays = 0;
-    List<Track> artistTracks = [];
-    if (artists.isNotEmpty && artists.first.count >= 3) {
-      top = artists.first.artistNames;
-      plays = artists.first.count;
-      artistTracks = (await db.tracksByArtists([
-        top,
-      ], limit: 10)).take(10).toList();
-      if (artistTracks.isEmpty) top = null;
-    }
-    if (mounted) {
-      setState(() {
-        _topArtist = top;
-        _topArtistPlays = plays;
-        _artistTracks = artistTracks;
-      });
-    }
-    // Penyembuhan metadata (Ronde Cacat Metadata): kartu rak yang artisnya
-    // kosong / tanpa sampul diselesaikan sekali dari provider, lalu rak
-    // dimuat ulang SEKALI — rekam lama sembuh di tempat, tanpa hapus data.
-    if (!_healedOnce && artistTracks.any(TrackMetadataHealer.needsHeal)) {
-      _healedOnce = true;
-      final healer = ref.read(trackMetadataHealerProvider);
-      final healed = await Future.wait(artistTracks.map(healer.healIfNeeded));
-      if (healed.any((h) => h != null) && mounted) await _load();
+    try {
+      final db = ref.read(appDbProvider);
+      final artists = await db.artistPlayCounts(limit: 5);
+      String? top;
+      var plays = 0;
+      List<Track> artistTracks = [];
+      if (artists.isNotEmpty && artists.first.count >= 3) {
+        top = artists.first.artistNames;
+        plays = artists.first.count;
+        artistTracks = (await db.tracksByArtists([
+          top,
+        ], limit: 10)).take(10).toList();
+        if (artistTracks.isEmpty) top = null;
+      }
+      if (mounted) {
+        setState(() {
+          _topArtist = top;
+          _topArtistPlays = plays;
+          _artistTracks = artistTracks;
+        });
+      }
+      // Penyembuhan metadata (Ronde Cacat Metadata): kartu rak yang artisnya
+      // kosong / tanpa sampul diselesaikan sekali dari provider, lalu rak
+      // dimuat ulang SEKALI — rekam lama sembuh di tempat, tanpa hapus data.
+      if (!_healedOnce && artistTracks.any(TrackMetadataHealer.needsHeal)) {
+        _healedOnce = true;
+        final healer = ref.read(trackMetadataHealerProvider);
+        final healed = await Future.wait(artistTracks.map(healer.healIfNeeded));
+        if (healed.any((h) => h != null) && mounted) await _load();
+      }
+    } catch (error, stackTrace) {
+      Observability.instance.log('personal-shelf-load-failed', '$error\n$stackTrace');
     }
   }
 
@@ -163,20 +168,19 @@ class _PersonalShelvesSectionState
   }
 
   Future<void> _load() async {
-    final db = ref.read(appDbProvider);
-    final liked = await db.likedWithPlayCounts();
-    // Ronde 8074: rak saran ini juga menghormati pengecualian selera.
-    final excl = await db.tasteExclusions();
-    final forgotten = liked
-        .where((e) => e.plays == 0)
-        .map((e) => e.track)
-        .where((t) => !isTrackExcluded(t, excl))
-        .take(5)
-        .toList();
-    if (mounted) {
-      setState(() {
-        _forgotten = forgotten;
-      });
+    try {
+      final db = ref.read(appDbProvider);
+      final liked = await db.likedWithPlayCounts();
+      final excl = await db.tasteExclusions();
+      final forgotten = liked
+          .where((e) => e.plays == 0)
+          .map((e) => e.track)
+          .where((t) => !isTrackExcluded(t, excl))
+          .take(5)
+          .toList();
+      if (mounted) setState(() => _forgotten = forgotten);
+    } catch (error, stackTrace) {
+      Observability.instance.log('personal-shelf-load-failed', '$error\n$stackTrace');
     }
   }
 

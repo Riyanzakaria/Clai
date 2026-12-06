@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../data/app_db.dart';
+import 'observability.dart';
 import 'ambient_theme.dart';
 
 /// Keadaan tema suasana yang diamati UI (immutable).
@@ -113,7 +114,11 @@ class AmbientController extends StateNotifier<AmbientState> {
       strengthName = await db.pref<String>('ui.ambientStrength');
       breathing = await db.pref<bool>('ui.ambientBreathing') ?? true;
       reduce = await db.pref<bool>('ui.reduceEffects') ?? false;
-    } catch (_) {
+    } catch (error, stackTrace) {
+      Observability.instance.log(
+        'ambient-prefs-load-failed',
+        '$error\n$stackTrace',
+      );
       return;
     }
     if (!mounted) return;

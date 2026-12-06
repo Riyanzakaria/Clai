@@ -25,6 +25,7 @@ import 'package:clai/player/audio_handler.dart';
 import 'package:clai/player/similarity.dart';
 import 'package:clai/providers/music_provider.dart';
 import 'package:clai/services/ambient_controller.dart';
+import 'package:clai/services/observability.dart';
 import 'package:clai/ui/collection_screen.dart';
 import 'package:clai/ui/menu_drawer.dart';
 import 'package:clai/ui/session_vault_screen.dart';
@@ -83,7 +84,9 @@ class _FakeSimilarity implements SimilaritySource {
 
 class _FailingPrefsDb extends AppDb {
   @override
-  Future<T?> pref<T>(String key) async => throw StateError('pref unavailable');
+  Future<T?> pref<T>(String key) async {
+    throw StateError('pref unavailable');
+  }
 }
 
 class _FailingCollectionMetaDb extends AppDb {
@@ -199,6 +202,35 @@ void main() {
       }
       await tester.pump();
     }
+
+    test(
+      'handler init memakai fokus bawaan dan menyelesaikan bacaan pref gagal',
+      () async {
+        final failingDb = _FailingPrefsDb();
+        Observability.instance.entries.clear();
+        final failingHandler = ClaiAudioHandler(
+          db: failingDb,
+          provider: _FakeProvider(),
+          similaritySource: _FakeSimilarity(),
+        );
+
+        await failingHandler.initialized;
+
+        expect(failingHandler.duckLowersVolume, isTrue);
+        expect(
+          Observability.instance.entries.any(
+            (entry) => entry.kind == 'pref-read-failed',
+          ),
+          isTrue,
+        );
+        expect(
+          Observability.instance.entries.any(
+            (entry) => entry.kind == 'audio-handler-init-failed',
+          ),
+          isFalse,
+        );
+      },
+    );
 
     testWidgets('markah membuka laci: wordmark, 4 pintu datar '
         '(keterangan laci dibuang — sapuan tegas 8081)',

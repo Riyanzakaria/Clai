@@ -62,30 +62,38 @@ class _SilenceTeachSheetState extends ConsumerState<SilenceTeachSheet> {
   }
 
   Future<void> _load() async {
-    final handler = ref.read(audioHandlerProvider);
-    final db = ref.read(appDbProvider);
-    final teaching = await db.trackTeaching(track.key);
-    final source = handler.silenceSourceFor(track);
-    final res = await handler.silenceAnalyzer.effectivePlan(
-      track,
-      source,
-      handler.silenceSensitivity,
-    );
-    if (!mounted) return;
-    setState(() {
-      _loading = false;
-      _teachingMode = teaching?.mode;
-      _corrupted = res.plan.teachingCorrupted;
-      _analysisState = res.analysisState;
-      // Daerah ajaran dibaca ulang dari baris ajaran (bukan rencana
-      // efektif) agar daftar tampil persis seperti tersimpan.
-      if (teaching?.mode == 'manual' && !_corrupted) {
-        _teachingRegions = res.plan.regions;
-      } else {
-        _teachingRegions = const [];
-      }
-      if (teaching == null) _autoRegions = res.plan.regions;
-    });
+    try {
+      final handler = ref.read(audioHandlerProvider);
+      final db = ref.read(appDbProvider);
+      final teaching = await db.trackTeaching(track.key);
+      final source = handler.silenceSourceFor(track);
+      final res = await handler.silenceAnalyzer.effectivePlan(
+        track,
+        source,
+        handler.silenceSensitivity,
+      );
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _teachingMode = teaching?.mode;
+        _corrupted = res.plan.teachingCorrupted;
+        _analysisState = res.analysisState;
+        // Daerah ajaran dibaca ulang dari baris ajaran (bukan rencana
+        // efektif) agar daftar tampil persis seperti tersimpan.
+        if (teaching?.mode == 'manual' && !_corrupted) {
+          _teachingRegions = res.plan.regions;
+        } else {
+          _teachingRegions = const [];
+        }
+        if (teaching == null) _autoRegions = res.plan.regions;
+      });
+    } catch (error, stackTrace) {
+      Observability.instance.log(
+        'silence-teaching-load-failed',
+        '$error\n$stackTrace',
+      );
+      if (mounted) setState(() => _loading = false);
+    }
   }
 
   String get _stateLine {

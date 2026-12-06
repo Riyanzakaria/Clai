@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 
 import '../data/app_db.dart';
 import '../player/queue_engine.dart';
+import 'observability.dart';
 
 /// Metadata tampilan satu sesi Brankas (snapshot penuh dimuat terpisah
 /// lewat [SessionVaultService.snapshotOf] — daftar & rak tidak membayar
@@ -180,6 +181,20 @@ class SessionVaultService extends ChangeNotifier {
     _sessions = rows.map(VaultSessionInfo.fromRow).toList();
     loaded = true;
     notifyListeners();
+  }
+
+  Future<void> loadForDisplay() async {
+    try {
+      await load();
+    } catch (error, stackTrace) {
+      _sessions = [];
+      loaded = true;
+      Observability.instance.log(
+        'session-vault-load-failed',
+        '$error\n$stackTrace',
+      );
+      notifyListeners();
+    }
   }
 
   /// Simpan antrean [engine] saat ini sebagai sesi bernama. Null bila

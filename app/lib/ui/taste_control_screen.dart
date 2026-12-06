@@ -13,6 +13,7 @@ import '../domain/taste_mirror.dart';
 import '../l10n/l10n.dart';
 import '../services/ambient_theme.dart';
 import '../services/cover_accent_service.dart';
+import '../services/observability.dart';
 import '../services/session_vault.dart' show vaultDateLabel;
 import '../services/taste_service.dart';
 import 'ownership_sheets.dart' show openExportSheet;
@@ -112,27 +113,24 @@ class _TasteControlScreenState extends ConsumerState<TasteControlScreen> {
   }
 
   Future<void> _load() async {
-    final taste = ref.read(tasteServiceProvider);
-    if (!taste.loaded) await taste.load();
-    final data = await taste.mirrorData();
-    if (!mounted) return;
-    setState(() {
-      _mirror = data.mirror;
-      _topArtists = data.topArtists;
-      _loading = false;
-      _seenExclusions = taste.exclusions.length;
-      _seenEmphasis = taste.recentEmphasis;
-    });
-    if (!_tagsRequested) {
-      _tagsRequested = true;
-      _loadTags(data.topArtists);
-    }
-    // Ronde 8089: sampul per artis menyusul sesudah cermin tampil
-    // (hero & peringkat menggambar ubin motif sampai sampul tiba),
-    // lalu warna tanda tangan sampul hero untuk wash ambient.
-    // Fase pengaya ini best-effort: kegagalannya (mis. basis data
-    // ditutup saat layar dibuang) tidak boleh menggagalkan layar.
     try {
+      final taste = ref.read(tasteServiceProvider);
+      if (!taste.loaded) await taste.load();
+      final data = await taste.mirrorData();
+      if (!mounted) return;
+      setState(() {
+        _mirror = data.mirror;
+        _topArtists = data.topArtists;
+        _loading = false;
+        _seenExclusions = taste.exclusions.length;
+        _seenEmphasis = taste.recentEmphasis;
+      });
+      if (!_tagsRequested) {
+        _tagsRequested = true;
+        _loadTags(data.topArtists);
+      }
+      // Sampul dan warna ambient adalah lapisan visual best-effort;
+      // kegagalannya tidak membatalkan data cermin yang sudah tampil.
       final covers = await taste.topArtistCovers();
       if (!mounted) return;
       setState(() => _covers = covers);
@@ -146,21 +144,26 @@ class _TasteControlScreenState extends ConsumerState<TasteControlScreen> {
           setState(() => _heroSource = source);
         }
       }
-    } catch (_) {
-      // Sampul & ambient adalah pengaya visual; cermin tetap sah.
+    } catch (error, stackTrace) {
+      Observability.instance.log('taste-screen-load-failed', '$error\n$stackTrace');
+      if (mounted) setState(() => _loading = false);
     }
   }
 
   /// Tag genre = pemanis opsional: dimuat malas untuk 5 artis teratas,
   /// kegagalan jaringan berarti barisnya tidak tampil (bukan galat).
   Future<void> _loadTags(List<TasteArtistRank> artists) async {
-    final taste = ref.read(tasteServiceProvider);
-    for (final a in artists.take(5)) {
-      final tags = await taste.genreTagsForArtist(a.name);
-      if (!mounted) return;
-      if (tags.isNotEmpty) {
-        setState(() => _tags[a.name] = tags);
+    try {
+      final taste = ref.read(tasteServiceProvider);
+      for (final a in artists.take(5)) {
+        final tags = await taste.genreTagsForArtist(a.name);
+        if (!mounted) return;
+        if (tags.isNotEmpty) {
+          setState(() => _tags[a.name] = tags);
+        }
       }
+    } catch (error, stackTrace) {
+      Observability.instance.log('taste-tags-load-failed', '$error\n$stackTrace');
     }
   }
 
@@ -858,17 +861,22 @@ class _TasteExclusionsScreenState extends ConsumerState<TasteExclusionsScreen> {
   }
 
   Future<void> _load() async {
-    final taste = ref.read(tasteServiceProvider);
-    if (!taste.loaded) await taste.load();
-    final data = await taste.mirrorData(topLimit: 10);
-    final tracks = await ref.read(appDbProvider).frequentTracks(limit: 10);
-    if (!mounted) return;
-    setState(() {
-      _topArtists = data.topArtists;
-      _topTracks = tracks;
-      _loading = false;
-      _seenExclusions = taste.exclusions.length;
-    });
+    try {
+      final taste = ref.read(tasteServiceProvider);
+      if (!taste.loaded) await taste.load();
+      final data = await taste.mirrorData(topLimit: 10);
+      final tracks = await ref.read(appDbProvider).frequentTracks(limit: 10);
+      if (!mounted) return;
+      setState(() {
+        _topArtists = data.topArtists;
+        _topTracks = tracks;
+        _loading = false;
+        _seenExclusions = taste.exclusions.length;
+      });
+    } catch (error, stackTrace) {
+      Observability.instance.log('taste-exclusions-load-failed', '$error\n$stackTrace');
+      if (mounted) setState(() => _loading = false);
+    }
   }
 
   void _snackExcluded(String label, TasteExclusion e) {
@@ -1155,7 +1163,7 @@ class _ResetTasteSheetState extends State<_ResetTasteSheet> {
   @override
   void initState() {
     super.initState();
-    widget.ref.read(appDbProvider).pref<int>(AppDb.prefLastExportAt).then((v) {
+    widget.ref.read(appDbProvider).prefOrNull<int>(AppDb.prefLastExportAt).then((v) {
       if (mounted) setState(() => _lastExportAt = v);
     });
   }

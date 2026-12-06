@@ -10,6 +10,7 @@ import '../data/app_db.dart';
 import '../core/tokens.dart';
 import '../l10n/l10n.dart';
 import '../services/library_transfer.dart';
+import '../services/observability.dart';
 import 'widgets.dart';
 
 /// Lembar Ekspor (Ronde 8070, D2 / F-12): satu berkas JSON berversi
@@ -49,11 +50,17 @@ class _ExportSheetState extends State<_ExportSheet> {
   void initState() {
     super.initState();
     final db = widget.ref.read(appDbProvider);
-    db.libraryCounts().then((c) {
-      if (mounted) setState(() => _counts = c);
+    withObservedFallback(
+      db.libraryCounts(),
+      kind: 'export-counts-load-failed',
+    ).then((c) {
+      if (mounted && c != null) setState(() => _counts = c);
     });
-    db.playlists().then((rows) {
-      if (mounted) {
+    withObservedFallback(
+      db.playlists(),
+      kind: 'export-playlists-load-failed',
+    ).then((rows) {
+      if (mounted && rows != null) {
         setState(
           () => _playlists = rows
               .where((r) => (r['is_system'] as int? ?? 0) == 0)

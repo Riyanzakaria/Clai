@@ -436,7 +436,7 @@ class _SessionVaultScreenState extends ConsumerState<SessionVaultScreen> {
   @override
   void initState() {
     super.initState();
-    ref.read(sessionVaultProvider).load();
+    ref.read(sessionVaultProvider).loadForDisplay();
   }
 
   @override
@@ -844,7 +844,7 @@ class _SessionShelfState extends ConsumerState<SessionShelf> {
   @override
   void initState() {
     super.initState();
-    ref.read(sessionVaultProvider).load();
+    ref.read(sessionVaultProvider).loadForDisplay();
   }
 
   @override

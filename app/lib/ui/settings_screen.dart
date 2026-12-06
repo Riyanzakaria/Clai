@@ -1024,17 +1024,17 @@ class _PlaybackPageState extends ConsumerState<_PlaybackPage> {
 
   Future<void> _load() async {
     final db = ref.read(appDbProvider);
-    final q = await db.pref<String>('playback.quality');
-    final a = await db.pref<bool>('playback.autoplay');
-    final r = await db.pref<bool>('playback.autoResume');
-    final sh = await db.pref<bool>('playback.shuffle');
-    final s = await db.pref<bool>('playback.smartShuffle');
-    final t = await db.pref<String>('playback.transition');
-    final x = await db.pref<double>('playback.crossfadeSecs');
-    final ds = await db.pref<bool>('playback.dataSaver');
-    final fb = await db.pref<String>('playback.focusBehavior');
-    final silOn = await db.pref<bool>('silence.enabled');
-    final silSens = await db.pref<String>('silence.sensitivity');
+    final q = await db.prefOrNull<String>('playback.quality');
+    final a = await db.prefOrNull<bool>('playback.autoplay');
+    final r = await db.prefOrNull<bool>('playback.autoResume');
+    final sh = await db.prefOrNull<bool>('playback.shuffle');
+    final s = await db.prefOrNull<bool>('playback.smartShuffle');
+    final t = await db.prefOrNull<String>('playback.transition');
+    final x = await db.prefOrNull<double>('playback.crossfadeSecs');
+    final ds = await db.prefOrNull<bool>('playback.dataSaver');
+    final fb = await db.prefOrNull<String>('playback.focusBehavior');
+    final silOn = await db.prefOrNull<bool>('silence.enabled');
+    final silSens = await db.prefOrNull<String>('silence.sensitivity');
     if (mounted) {
       setState(() {
         if (q != null) {
@@ -1303,10 +1303,10 @@ class _DownloadsPageState extends ConsumerState<_DownloadsPage> {
   @override
   void initState() {
     super.initState();
-    ref.read(appDbProvider).pref<bool>('offline.enabled').then((o) {
+    ref.read(appDbProvider).prefOrNull<bool>('offline.enabled').then((o) {
       if (mounted && o != null) setState(() => _offline = o);
     });
-    ref.read(appDbProvider).pref<int>('downloads.quotaBytes').then((b) {
+    ref.read(appDbProvider).prefOrNull<int>('downloads.quotaBytes').then((b) {
       if (mounted && b != null) {
         setState(
           () => _quotaGb = b <= 0 ? 0 : (b / (1024 * 1024 * 1024)).round(),
@@ -1402,10 +1402,10 @@ class _TampilanCardState extends ConsumerState<_TampilanCard> {
   @override
   void initState() {
     super.initState();
-    ref.read(appDbProvider).pref<bool>('ui.dynamicAccent').then((da) {
+    ref.read(appDbProvider).prefOrNull<bool>('ui.dynamicAccent').then((da) {
       if (mounted && da != null) setState(() => _dynamicAccent = da);
     });
-    ref.read(appDbProvider).pref<String>('ui.greetingName').then((gn) {
+    ref.read(appDbProvider).prefOrNull<String>('ui.greetingName').then((gn) {
       if (mounted && gn != null) setState(() => _greetingName = gn);
     });
   }
@@ -1961,7 +1961,7 @@ class _DataSectionsState extends ConsumerState<_DataSections> {
   @override
   void initState() {
     super.initState();
-    ref.read(appDbProvider).pref<int>('data.historyDays').then((v) {
+    ref.read(appDbProvider).prefOrNull<int>('data.historyDays').then((v) {
       if (mounted && v != null) setState(() => _historyDays = v);
     });
   }

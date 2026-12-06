@@ -4,6 +4,7 @@ import '../app.dart';
 import '../core/clai_icons.dart';
 import '../core/tokens.dart';
 import '../l10n/l10n.dart';
+import '../services/observability.dart';
 import 'widgets.dart';
 
 /// Seksi Pengaturan: ListenBrainz (F2). Token adalah milik pengguna, diisi
@@ -33,15 +34,29 @@ class _ListenBrainzSettingsSectionState
   }
 
   Future<void> _load() async {
-    final svc = ref.read(listenBrainzServiceProvider);
-    final en = await svc.enabled;
-    final tok = await svc.token;
-    if (mounted) {
-      setState(() {
-        _enabled = en;
-        _tokenCtrl.text = tok ?? '';
-        _loaded = true;
-      });
+    try {
+      final svc = ref.read(listenBrainzServiceProvider);
+      final en = await svc.enabled;
+      final tok = await svc.token;
+      if (mounted) {
+        setState(() {
+          _enabled = en;
+          _tokenCtrl.text = tok ?? '';
+          _loaded = true;
+        });
+      }
+    } catch (error, stackTrace) {
+      Observability.instance.log(
+        'listenbrainz-prefs-load-failed',
+        '$error\n$stackTrace',
+      );
+      if (mounted) {
+        setState(() {
+          _enabled = false;
+          _tokenCtrl.clear();
+          _loaded = true;
+        });
+      }
     }
   }
 

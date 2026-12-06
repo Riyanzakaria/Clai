@@ -10,6 +10,7 @@ import '../core/tokens.dart';
 import '../domain/models.dart';
 import '../l10n/l10n.dart';
 import '../services/ambient_theme.dart';
+import '../services/observability.dart';
 import '../services/waveform.dart';
 import 'announcement.dart';
 import 'cover_accent_glow.dart';
@@ -149,42 +150,48 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   bool _bgExpanded = false;
 
   Future<void> _load() async {
-    final db = ref.read(appDbProvider);
-    final recent = await db.recentTracks(limit: 10);
-    final frequent = await db.frequentTracks(limit: 10);
-    final topWeek = await db.topPlayedSince(
-      weekStartMonday(DateTime.now()).millisecondsSinceEpoch,
-      limit: 3,
-    );
-    final likedTracks = await db.likedTracks();
-    final greetingName = ((await db.pref<String>('ui.greetingName')) ?? '')
-        .trim();
-    final everPlayed = await db.pref<bool>('playback.everPlayed') ?? false;
-    final dismissed = await db.pref<bool>('ui.bgReminderDismissed') ?? false;
-    var showBg = false;
-    if (everPlayed && !dismissed) {
-      final notif = await Permission.notification.isGranted;
-      final battery = await Permission.ignoreBatteryOptimizations.isGranted;
-      showBg = bgReminderVisible(
-        everPlayed: everPlayed,
-        dismissed: dismissed,
-        notifGranted: notif,
-        batteryGranted: battery,
+    try {
+      final db = ref.read(appDbProvider);
+      final recent = await db.recentTracks(limit: 10);
+      final frequent = await db.frequentTracks(limit: 10);
+      final topWeek = await db.topPlayedSince(
+        weekStartMonday(DateTime.now()).millisecondsSinceEpoch,
+        limit: 3,
       );
-    }
-    if (mounted) {
-      setState(() {
-        _recent = recent;
-        _frequent = frequent;
-        _topWeek = topWeek;
-        _likedArtworkUrls = likedTracks
-            .map((t) => t.artworkUrl ?? '')
-            .where((u) => u.isNotEmpty)
-            .take(4)
-            .toList();
-        _greetingName = greetingName;
-        _showBgCard = showBg;
-      });
+      final likedTracks = await db.likedTracks();
+      final greetingName =
+          ((await db.prefOrNull<String>('ui.greetingName')) ?? '').trim();
+      final everPlayed =
+          await db.prefOrNull<bool>('playback.everPlayed') ?? false;
+      final dismissed =
+          await db.prefOrNull<bool>('ui.bgReminderDismissed') ?? false;
+      var showBg = false;
+      if (everPlayed && !dismissed) {
+        final notif = await Permission.notification.isGranted;
+        final battery = await Permission.ignoreBatteryOptimizations.isGranted;
+        showBg = bgReminderVisible(
+          everPlayed: everPlayed,
+          dismissed: dismissed,
+          notifGranted: notif,
+          batteryGranted: battery,
+        );
+      }
+      if (mounted) {
+        setState(() {
+          _recent = recent;
+          _frequent = frequent;
+          _topWeek = topWeek;
+          _likedArtworkUrls = likedTracks
+              .map((t) => t.artworkUrl ?? '')
+              .where((u) => u.isNotEmpty)
+              .take(4)
+              .toList();
+          _greetingName = greetingName;
+          _showBgCard = showBg;
+        });
+      }
+    } catch (error, stackTrace) {
+      Observability.instance.log('home-load-failed', '$error\n$stackTrace');
     }
   }
 
@@ -270,10 +277,19 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                           ),
                           TextButton(
                             onPressed: () async {
-                              await ref
-                                  .read(appDbProvider)
-                                  .setPref('ui.bgReminderDismissed', true);
-                              if (mounted) setState(() => _showBgCard = false);
+                              try {
+                                await ref
+                                    .read(appDbProvider)
+                                    .setPref('ui.bgReminderDismissed', true);
+                                if (mounted) {
+                                  setState(() => _showBgCard = false);
+                                }
+                              } catch (error, stackTrace) {
+                                Observability.instance.log(
+                                  'background-reminder-dismiss-failed',
+                                  '$error\n$stackTrace',
+                                );
+                              }
                             },
                             child: Text(
                               context.l10n.commonLater,
