@@ -491,6 +491,8 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   final MusicProvider provider;
   final SimilaritySource similaritySource;
   final AudioFxService _fx = AudioFxService();
+  late final Future<void> _initialized;
+  Future<void> get initialized => _initialized;
 
   /// Header aliran TIDAK lewat proxy lokal just_audio (v4.2, terbukti logcat emulator):
   /// dengan nilai bawaan (true), UriAudioSource ber-header disajikan lewat proxy HTTP
@@ -3069,7 +3071,12 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     required this.provider,
     required this.similaritySource,
   }) {
-    _init();
+    _initialized = _init().catchError((Object error, StackTrace stackTrace) {
+      Observability.instance.log(
+        'audio-handler-init-failed',
+        '$error\n$stackTrace',
+      );
+    });
   }
 
   Future<T> _serial<T>(Future<T> Function() op) {
@@ -3135,7 +3142,8 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     // bendera itu framework tidak pernah mengirim peristiwa CAN_DUCK
     // (lihat willPauseWhenDuckedForFocusBehavior). AudioSessionConfiguration
     // .music() tidak memasangnya (null), jadi dipasang eksplisit di sini.
-    final focusBehavior = await db.pref<String>('playback.focusBehavior');
+    final focusBehavior =
+        await db.prefOrNull<String>('playback.focusBehavior');
     await session.configure(
       AudioSessionConfiguration.music().copyWith(
         androidWillPauseWhenDucked: willPauseWhenDuckedForFocusBehavior(

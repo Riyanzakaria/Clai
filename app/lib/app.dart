@@ -19,6 +19,7 @@ import 'providers/spotify/spotify_provider.dart';
 import 'services/direct_web_engine.dart';
 import 'services/ambient_controller.dart';
 import 'services/ambient_theme.dart';
+import 'services/observability.dart';
 import 'services/waveform.dart';
 import 'services/waveform_recorder.dart';
 import 'services/audio_fx_service.dart';
@@ -885,7 +886,10 @@ class _ClaiAppState extends ConsumerState<ClaiApp> with WidgetsBindingObserver {
     // di Player/Pengaturan berlaku seketika untuk trek yang sedang
     // berjalan maupun berikutnya.
     handler.samaranCheck = () => ref.read(tasteServiceProvider).samaranOn;
-    ref.read(tasteServiceProvider).load();
+    observeCompletion(
+      ref.read(tasteServiceProvider).load(),
+      kind: 'taste-load-failed',
+    );
     // Cacat A (2008): izin notifikasi diminta pada MOMEN YANG BENAR —
     // pemutaran aktif pertama (sekali per pemasangan). Tanpa izin
     // POST_NOTIFICATIONS (Android 13+), notifikasi media tidak tampil
@@ -898,14 +902,14 @@ class _ClaiAppState extends ConsumerState<ClaiApp> with WidgetsBindingObserver {
     handler.playbackState.listen((state) {
       if (notifAskedHandled || !state.playing) return;
       notifAskedHandled = true;
-      () async {
+      observeCompletion(() async {
         final db = ref.read(appDbProvider);
         if (await db.pref<bool>('ui.notifPermAsked') == true) return;
         if (!await Permission.notification.isGranted) {
           await Permission.notification.request();
         }
         await db.setPref('ui.notifPermAsked', true);
-      }();
+      }(), kind: 'notification-permission-init-failed');
     });
     handler.notices.stream.listen((msg) {
       final ctx = _scaffoldKey.currentContext;
@@ -917,9 +921,17 @@ class _ClaiAppState extends ConsumerState<ClaiApp> with WidgetsBindingObserver {
         );
       }
     });
-    ref.read(libraryProvider).load();
+    final library = ref.read(libraryProvider);
+    library.load().catchError((Object error, StackTrace stackTrace) {
+      library.loaded = true;
+      library.notifyListeners();
+      Observability.instance.log(
+        'library-load-failed',
+        '$error\n$stackTrace',
+      );
+    });
     // Bahasa (PRD Bab 3): muat pengganti manual tersimpan; bawaan = sistem.
-    ref.read(appDbProvider).pref<String>('ui.language').then((v) {
+    ref.read(appDbProvider).prefOrNull<String>('ui.language').then((v) {
       if (v == 'id' || v == 'en')
         ref.read(localeOverrideProvider.notifier).state = v;
     });
@@ -933,6 +945,11 @@ class _ClaiAppState extends ConsumerState<ClaiApp> with WidgetsBindingObserver {
     upd.loadPrefs().then((_) async {
       await upd.evaluateAnnouncement();
       await upd.maybeAutoCheck();
+    }).catchError((Object error, StackTrace stackTrace) {
+      Observability.instance.log(
+        'update-init-failed',
+        '$error\n$stackTrace',
+      );
     });
     // F2 Batch 2: unduhan — satu instans layanan (provider) disambungkan ke
     // handler: peta path untuk sumber berkas lokal + sumber isi ulang offline.
@@ -945,6 +962,11 @@ class _ClaiAppState extends ConsumerState<ClaiApp> with WidgetsBindingObserver {
     dl.load().then((_) {
       handler.downloadedPaths = dl.downloadedPaths;
       handler.downloadedFormats = dl.downloadedFormats;
+    }).catchError((Object error, StackTrace stackTrace) {
+      Observability.instance.log(
+        'download-init-failed',
+        '$error\n$stackTrace',
+      );
     });
     // F2 Batch 2: Lanjut Besok — kait timer tidur ke handler.
     // D-15 (Sapuan): yang disimpan kini SNAPSHOT ANTREAN PENUH (konteks +
@@ -974,7 +996,10 @@ class _ClaiAppState extends ConsumerState<ClaiApp> with WidgetsBindingObserver {
     // D-15: interaksi manual ≤10 menit sesudah timer berbunyi membatalkan
     // simpanan Lanjut Besok (pengguna sudah bangun & memilih sendiri).
     sleep.onPostFireInteraction = () {
-      ref.read(appDbProvider).setPref('sleep.last', null);
+      observeCompletion(
+        ref.read(appDbProvider).setPref('sleep.last', null),
+        kind: 'sleep-pref-clear-failed',
+      );
     };
     // F2.5: peredupan bentang akhir timer tidur — layanan memberi tahu
     // kapan rampa harus mulai/batal; mode akhir-lagu dipicu handler dari
@@ -1016,6 +1041,11 @@ class _ClaiAppState extends ConsumerState<ClaiApp> with WidgetsBindingObserver {
     });
     driving.load().then((_) {
       handler.drivingPatterns = driving.on && driving.scheme == 'patterns';
+    }).catchError((Object error, StackTrace stackTrace) {
+      Observability.instance.log(
+        'driving-init-failed',
+        '$error\n$stackTrace',
+      );
     });
     // F2 Batch 2: Antrean Suara — handler untuk aksi perintah.
     ref.read(voiceServiceProvider).handler = handler;

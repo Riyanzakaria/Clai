@@ -3,17 +3,38 @@ import 'dart:io';
 import 'package:clai/data/app_db.dart';
 import 'package:clai/domain/models.dart';
 import 'package:clai/services/waveform.dart';
+import 'package:clai/services/observability.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 Track t(String id) => Track(key: TrackKey('ytmusic', id), title: 'Lagu $id',
     artistNames: 'Artis', duration: const Duration(minutes: 2), playableRef: id);
 
+class _FailingPrefsDb extends AppDb {
+  @override
+  Future<T?> pref<T>(String key) async => throw StateError('pref unavailable');
+}
+
 void main() {
   setUpAll(() {
     sqfliteFfiInit();
     databaseFactory = databaseFactoryFfi;
   });
+
+  test(
+    'prefOrNull logs and falls back without changing pref error semantics',
+    () async {
+      final db = _FailingPrefsDb();
+      Observability.instance.entries.clear();
+
+      expect(await db.prefOrNull<bool>('ui.test'), isNull);
+      expect(
+        Observability.instance.entries.last.kind,
+        'pref-read-failed',
+      );
+      await expectLater(db.pref<bool>('ui.test'), throwsStateError);
+    },
+  );
 
   test('skema v1 terbuka; suka & playlist bertahan dalam satu siklus', () async {
     final db = AppDb();

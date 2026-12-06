@@ -10,6 +10,7 @@ import '../l10n/l10n.dart';
 import '../player/queue_engine.dart' as qe;
 import '../services/ambient_theme.dart';
 import '../services/download_service.dart';
+import '../services/observability.dart';
 import 'cover_accent_glow.dart';
 import 'widgets.dart';
 
@@ -70,9 +71,12 @@ class _ContentScreenState extends ConsumerState<ContentScreen> {
       // D-10: sumber tak terjangkau → tawarkan salinan cache lokal halaman
       // ini (album_tracks/remote_playlists) dengan label jujur, bukan
       // layar gagal polos, bila halaman pernah dibuka sebelumnya.
-      final cached = await ref
-          .read(appDbProvider)
-          .browseCachePage(widget.kind, widget.id);
+      final cached = await withObservedFallback(
+        ref
+            .read(appDbProvider)
+            .browseCachePage(widget.kind, widget.id),
+        kind: 'content-cache-load-failed',
+      );
       if (cached != null && cached.tracks.isNotEmpty) {
         if (mounted) {
           setState(() {

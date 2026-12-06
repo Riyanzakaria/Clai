@@ -10,6 +10,7 @@ import '../domain/personal_rank.dart';
 import '../domain/taste_mirror.dart';
 import '../domain/transfer_data.dart';
 import '../services/waveform.dart';
+import '../services/observability.dart';
 
 /// Basis data lokal Clai — skema fisik TECHNICAL-BLUEPRINT Bab 2 (SQLite).
 /// ADR-003: sqflite menggantikan drift; aturan migrasi Bab 2.5 tetap berlaku penuh:
@@ -19,6 +20,8 @@ class AppDb {
   static const schemaVersion = 14;
   Database? _db;
   Future<Database>? _opening;
+  Future<void>? _closing;
+  bool _closed = false;
 
   /// Sapuan D-12: true bila pembukaan terakhir pulih dari cadangan karena
   /// migrasi gagal — aplikasi tetap mulai (Blueprint 2.5) dan kegagalannya
@@ -33,6 +36,11 @@ class AppDb {
   /// Koleksi, dan LibraryController meminta DB bersamaan.)
   /// Kegagalan buka membersihkan [_opening] agar percobaan ulang mungkin.
   Future<Database> get db {
+    if (_closed) {
+      return Future.error(
+        StateError('AppDb is closed; use openAt(path) to reopen it explicitly'),
+      );
+    }
     final ready = _db;
     if (ready != null) return Future.value(ready);
     return _opening ??= _openTracked(_openDefault);
@@ -58,7 +66,10 @@ class AppDb {
   }
 
   /// Dipakai uji (databaseFactory ffi + path memori). Ikut single-flight yang sama.
-  Future<Database> openAt(String path) {
+  Future<Database> openAt(String path) async {
+    final closing = _closing;
+    if (closing != null) await closing;
+    _closed = false;
     final ready = _db;
     if (ready != null) return Future.value(ready);
     return _opening ??= _openTracked(() => _openWithRecovery(path));
@@ -122,9 +133,16 @@ class AppDb {
 
   /// Menutup basis data dan membersihkan state single-flight.
   /// Aman dipanggil walau belum pernah terbuka atau sudah tertutup;
-  /// sesudah ditutup, [db]/[openAt] membuka ulang dari awal.
+  /// sesudah ditutup, hanya [openAt] yang boleh membukanya kembali.
   /// (Penting di Windows: berkas SQLite yang masih terbuka tidak bisa dihapus.)
-  Future<void> close() async {
+  Future<void> close() {
+    _closed = true;
+    return _closing ??= _close().whenComplete(() {
+      _closing = null;
+    });
+  }
+
+  Future<void> _close() async {
     final opening = _opening;
     if (opening != null) {
       // Pembukaan sedang berjalan: tunggu selesai agar koneksinya ikut tertutup,
@@ -1740,6 +1758,20 @@ class AppDb {
     // yang tak cocok tipe kini dibaca sebagai "tidak ada".
     final decoded = jsonDecode(rows.first['value_json'] as String);
     return decoded is T ? decoded : null;
+  }
+
+  /// Bacaan preferensi untuk inisialisasi/UI dengan nilai bawaan yang ada.
+  /// Jalur keputusan harus tetap memakai [pref] agar kegagalan DB dilempar.
+  Future<T?> prefOrNull<T>(String key) async {
+    try {
+      return await pref<T>(key);
+    } catch (error, stackTrace) {
+      Observability.instance.log(
+        'pref-read-failed',
+        '$key: $error\n$stackTrace',
+      );
+      return null;
+    }
   }
 
   Future<void> setPref(String key, Object? value) async {

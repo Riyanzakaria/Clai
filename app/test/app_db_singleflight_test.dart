@@ -57,4 +57,29 @@ void main() {
     expect(identical(d1, d2), isTrue);
     expect(await d1.getVersion(), AppDb.schemaVersion);
   });
+
+  test(
+    'getter tertutup gagal cepat; openAt adalah satu-satunya buka ulang',
+    () async {
+      final db = appDb = AppDb();
+      final path = p.join(tmp.path, 'closed.db');
+      await db.openAt(path);
+      await db.close();
+
+      await expectLater(
+        db.db,
+        throwsA(
+          isA<StateError>().having(
+            (error) => error.message,
+            'message',
+            contains('use openAt(path)'),
+          ),
+        ),
+      );
+
+      final reopened = await db.openAt(path);
+      expect(reopened.isOpen, isTrue);
+      expect(identical(await db.db, reopened), isTrue);
+    },
+  );
 }

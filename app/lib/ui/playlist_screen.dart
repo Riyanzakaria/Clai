@@ -6,6 +6,7 @@ import '../core/clai_icons.dart';
 import '../core/tokens.dart';
 import '../domain/models.dart';
 import '../l10n/l10n.dart';
+import '../services/observability.dart';
 import 'share_playlist_sheet.dart';
 import 'widgets.dart';
 
@@ -26,7 +27,11 @@ class _PlaylistScreenState extends ConsumerState<PlaylistScreen> {
   void initState() { super.initState(); _load(); }
 
   Future<void> _load() async {
-    final tracks = await ref.read(appDbProvider).playlistTracks(widget.playlistId);
+    final tracks = await withObservedFallback(
+          ref.read(appDbProvider).playlistTracks(widget.playlistId),
+          kind: 'playlist-load-failed',
+        ) ??
+        const <Track>[];
     if (mounted) setState(() { _tracks = tracks; _loading = false; });
   }
 

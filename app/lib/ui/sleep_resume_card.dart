@@ -48,7 +48,7 @@ class _SleepResumeCardState extends ConsumerState<SleepResumeCard> {
 
   Future<void> _load() async {
     final db = ref.read(appDbProvider);
-    final raw = await db.pref<String>('sleep.last');
+    final raw = await db.prefOrNull<String>('sleep.last');
     if (raw == null) return;
     try {
       final m = jsonDecode(raw) as Map<String, Object?>;

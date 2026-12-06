@@ -56,7 +56,7 @@ class _DirectPathSectionState extends ConsumerState<DirectPathSection> {
     final v = await ref
         .read(ytMusicProvider)
         .db
-        .pref<bool>(DirectStreamService.killSwitchPrefKey);
+        .prefOrNull<bool>(DirectStreamService.killSwitchPrefKey);
     if (mounted) setState(() => _enabled = v ?? true);
   }
 

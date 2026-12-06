@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../app.dart';
+import '../services/observability.dart';
 import '../core/tokens.dart';
 import '../services/cover_accent.dart';
 import '../services/cover_accent_service.dart';
@@ -65,12 +66,15 @@ class _CoverAccentBuilderState extends ConsumerState<CoverAccentBuilder> {
 
   Future<void> _load() async {
     final db = ref.read(appDbProvider);
-    final on = await db.pref<bool>('ui.dynamicAccent') ?? true;
+    final on = await db.prefOrNull<bool>('ui.dynamicAccent') ?? true;
     if (!on || widget.artworkUrl == null) {
       if (mounted) setState(() => _tonal = null);
       return;
     }
-    final tonal = await CoverAccentService(db).tonalForUrl(widget.artworkUrl);
+    final tonal = await withObservedFallback(
+      CoverAccentService(db).tonalForUrl(widget.artworkUrl),
+      kind: 'cover-accent-load-failed',
+    );
     if (mounted) setState(() => _tonal = tonal);
   }
 
@@ -116,12 +120,15 @@ class _CoverAccentGlowState extends ConsumerState<CoverAccentGlow> {
 
   Future<void> _load() async {
     final db = ref.read(appDbProvider);
-    final on = await db.pref<bool>('ui.dynamicAccent') ?? true;
+    final on = await db.prefOrNull<bool>('ui.dynamicAccent') ?? true;
     if (!on || widget.artworkUrl == null) {
       if (mounted) setState(() => _tonal = null);
       return;
     }
-    final tonal = await CoverAccentService(db).tonalForUrl(widget.artworkUrl);
+    final tonal = await withObservedFallback(
+      CoverAccentService(db).tonalForUrl(widget.artworkUrl),
+      kind: 'cover-accent-load-failed',
+    );
     if (mounted) setState(() => _tonal = tonal);
   }
 

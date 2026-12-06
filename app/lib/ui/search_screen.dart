@@ -12,6 +12,7 @@ import 'mood_screen.dart';
 import 'spotify_playlist_screen.dart';
 import '../l10n/l10n.dart';
 import '../services/capture_service.dart';
+import '../services/observability.dart';
 import 'capture_sheet.dart';
 import 'glass.dart';
 import 'widgets.dart';
@@ -151,7 +152,11 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
   }
 
   Future<void> _loadHistory() async {
-    final h = await ref.read(appDbProvider).searchHistory();
+    final h = await withObservedFallback(
+          ref.read(appDbProvider).searchHistory(),
+          kind: 'search-history-load-failed',
+        ) ??
+        const <String>[];
     if (mounted) setState(() => _history = h);
   }
 

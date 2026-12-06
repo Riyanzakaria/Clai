@@ -169,7 +169,7 @@ class _UpdateHomeBannerState extends ConsumerState<UpdateHomeBanner> {
   @override
   void initState() {
     super.initState();
-    ref.read(appDbProvider).pref<String>('update.dismissedTag').then((v) {
+    ref.read(appDbProvider).prefOrNull<String>('update.dismissedTag').then((v) {
       if (mounted) setState(() { _dismissedTag = v; _loaded = true; });
     });
   }

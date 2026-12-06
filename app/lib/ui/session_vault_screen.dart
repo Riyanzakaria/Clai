@@ -9,8 +9,17 @@ import '../l10n/l10n.dart';
 import '../player/audio_handler.dart' show collectSnapshotKeys;
 import '../player/queue_engine.dart';
 import '../services/session_vault.dart';
+import '../services/observability.dart';
 import 'glass.dart';
 import 'widgets.dart';
+
+void _loadVaultForDisplay(SessionVaultService vault) {
+  vault.load().catchError((Object error, StackTrace stackTrace) {
+    vault.loaded = true;
+    vault.notifyListeners();
+    Observability.instance.log('session-vault-load-failed', '$error\n$stackTrace');
+  });
+}
 
 /// Brankas Sesi (Ronde 8072, Workstream D / KOMPOSISI-F3 Paket Pertama
 /// butir 6): arsip permanen sesi putar. Simpan menangkap snapshot
@@ -436,7 +445,7 @@ class _SessionVaultScreenState extends ConsumerState<SessionVaultScreen> {
   @override
   void initState() {
     super.initState();
-    ref.read(sessionVaultProvider).load();
+    _loadVaultForDisplay(ref.read(sessionVaultProvider));
   }
 
   @override
@@ -844,7 +853,7 @@ class _SessionShelfState extends ConsumerState<SessionShelf> {
   @override
   void initState() {
     super.initState();
-    ref.read(sessionVaultProvider).load();
+    _loadVaultForDisplay(ref.read(sessionVaultProvider));
   }
 
   @override
