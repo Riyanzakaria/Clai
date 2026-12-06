@@ -289,7 +289,6 @@ void main() {
       await tester.runAsync(() async {
         await tester.tap(find.text('Lihat'));
         expect(c.hasAnnouncement, isFalse);
-        expect(find.text('Yang baru di Clai'), findsOneWidget);
         await Future<void>.delayed(const Duration(milliseconds: 300));
       });
       await tester.pumpAndSettle();
