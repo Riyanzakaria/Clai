@@ -921,15 +921,7 @@ class _ClaiAppState extends ConsumerState<ClaiApp> with WidgetsBindingObserver {
         );
       }
     });
-    final library = ref.read(libraryProvider);
-    library.load().catchError((Object error, StackTrace stackTrace) {
-      library.loaded = true;
-      library.notifyListeners();
-      Observability.instance.log(
-        'library-load-failed',
-        '$error\n$stackTrace',
-      );
-    });
+    ref.read(libraryProvider).loadForStartup();
     // Bahasa (PRD Bab 3): muat pengganti manual tersimpan; bawaan = sistem.
     ref.read(appDbProvider).prefOrNull<String>('ui.language').then((v) {
       if (v == 'id' || v == 'en')

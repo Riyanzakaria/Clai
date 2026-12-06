@@ -3285,7 +3285,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         await _syncVisualizer();
         if (decision.isFirst || prev != null) {
           final countsAfter = await _fx.fxCounts();
-          final eqOn = await db.pref<bool>('audiofx.enabled') ?? false;
+          final eqOn = await db.prefOrNull<bool>('audiofx.enabled') ?? false;
           final fxState =
               'normalisasi=${normalizationOn ? 'nyala' : 'mati'} '
               'napasVis=${breathVisWanted ? 'nyala' : 'mati'} '

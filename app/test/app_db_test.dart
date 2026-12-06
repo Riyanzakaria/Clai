@@ -2,6 +2,8 @@ import 'dart:io';
 
 import 'package:clai/data/app_db.dart';
 import 'package:clai/domain/models.dart';
+import 'package:clai/services/library_controller.dart';
+import 'package:clai/services/session_vault.dart';
 import 'package:clai/services/waveform.dart';
 import 'package:clai/services/observability.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -13,6 +15,16 @@ Track t(String id) => Track(key: TrackKey('ytmusic', id), title: 'Lagu $id',
 class _FailingPrefsDb extends AppDb {
   @override
   Future<T?> pref<T>(String key) async => throw StateError('pref unavailable');
+}
+
+class _FailingInitDb extends AppDb {
+  @override
+  Future<Set<TrackKey>> likedKeys() async =>
+      throw StateError('library unavailable');
+
+  @override
+  Future<List<Map<String, Object?>>> vaultSessions() async =>
+      throw StateError('vault unavailable');
 }
 
 void main() {
@@ -33,6 +45,37 @@ void main() {
         'pref-read-failed',
       );
       await expectLater(db.pref<bool>('ui.test'), throwsStateError);
+    },
+  );
+
+  test(
+    'fire-and-forget service loads record failures and publish empty state',
+    () async {
+      final db = _FailingInitDb();
+      final library = LibraryController(db);
+      final vault = SessionVaultService(db);
+      var libraryNotifications = 0;
+      var vaultNotifications = 0;
+      library.addListener(() => libraryNotifications++);
+      vault.addListener(() => vaultNotifications++);
+      Observability.instance.entries.clear();
+
+      await library.loadForStartup();
+      await vault.loadForDisplay();
+
+      expect(library.loaded, isTrue);
+      expect(library.likedKeys, isEmpty);
+      expect(library.playlists, isEmpty);
+      expect(libraryNotifications, 1);
+      expect(vault.loaded, isTrue);
+      expect(vault.sessions, isEmpty);
+      expect(vaultNotifications, 1);
+      expect(
+        Observability.instance.entries.map((entry) => entry.kind),
+        containsAll(['library-load-failed', 'session-vault-load-failed']),
+      );
+      library.dispose();
+      vault.dispose();
     },
   );
 

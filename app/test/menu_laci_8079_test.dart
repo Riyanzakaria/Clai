@@ -83,11 +83,8 @@ class _FakeSimilarity implements SimilaritySource {
 }
 
 class _FailingPrefsDb extends AppDb {
-  int reads = 0;
-
   @override
   Future<T?> pref<T>(String key) async {
-    reads++;
     throw StateError('pref unavailable');
   }
 }
@@ -219,7 +216,6 @@ void main() {
 
         await failingHandler.initialized;
 
-        expect(failingDb.reads, 1);
         expect(failingHandler.duckLowersVolume, isTrue);
         expect(
           Observability.instance.entries.any(

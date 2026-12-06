@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:uuid/uuid.dart';
 import '../data/app_db.dart';
 import '../domain/models.dart';
+import 'observability.dart';
 
 class PlaylistInfo {
   final String id, name;
@@ -72,6 +73,20 @@ class LibraryController extends ChangeNotifier {
     await _loadSavedItems();
     loaded = true;
     notifyListeners();
+  }
+
+  Future<void> loadForStartup() async {
+    try {
+      await load();
+    } catch (error, stackTrace) {
+      _liked = {};
+      _playlists = [];
+      _savedAlbums = [];
+      _savedArtists = [];
+      loaded = true;
+      Observability.instance.log('library-load-failed', '$error\n$stackTrace');
+      notifyListeners();
+    }
   }
 
   Future<void> toggleLike(Track t) async {
