@@ -39,6 +39,12 @@ void main() {
       }
       expect(crossfade, contains('await _xfSkipNext();'));
       expect(gapless, contains('await skipToNext();'));
+      expect(handler, contains('_stopAfterDoorCutRun(\'crossfade\')'));
+      expect(handler, contains('_stopAfterDoorCutRun(\'gapless\')'));
+      expect(
+        handler,
+        contains('sebab=potong-beruntun potongan=\$_consecutiveDoorCuts'),
+      );
     });
 
     test('only original errors emit the unplayable notice and failure count', () {

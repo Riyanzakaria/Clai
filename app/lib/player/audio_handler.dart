@@ -7946,6 +7946,25 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     );
   }
 
+  Future<void> _stopAfterDoorCutRun(String jalur) async {
+    _recoveryPending = false;
+    _lastPauseCause = PauseCause.autoStop;
+    _playIntentActive = false;
+    _autoStopAt = DateTime.now();
+    _probationActive = false;
+    _probationCandidateKey = null;
+    _probationCutPending = false;
+    Observability.instance.log(
+      'berhenti-otomatis',
+      'sebab=potong-beruntun potongan=$_consecutiveDoorCuts '
+          'asli=$_consecutiveFailures jalur=$jalur',
+    );
+    notices.add(l10n.noticeAutoStop);
+    await _activePlayer.stop();
+    _consecutiveFailures = 0;
+    _consecutiveDoorCuts = 0;
+  }
+
   Future<void> _recoverFromPlayerError(Object e) async {
     // v4.3: galat interupsi (muat disela) bukan kegagalan putar — diamkan.
     if (isInterruptionError(e)) return;
@@ -7998,21 +8017,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
           _probationCutPending = true;
         }
         if (_consecutiveDoorCuts >= 8) {
-          _recoveryPending = false;
-          _lastPauseCause = PauseCause.autoStop;
-          _playIntentActive = false;
-          _autoStopAt = DateTime.now();
-          _probationActive = false;
-          _probationCandidateKey = null;
-          Observability.instance.log(
-            'berhenti-otomatis',
-            'sebab=potong-beruntun potongan=$_consecutiveDoorCuts '
-                'asli=$_consecutiveFailures jalur=crossfade',
-          );
-          notices.add(l10n.noticeAutoStop);
-          await _activePlayer.stop();
-          _consecutiveFailures = 0;
-          _consecutiveDoorCuts = 0;
+          await _stopAfterDoorCutRun('crossfade');
           return;
         }
       } else {
@@ -8107,21 +8112,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         _probationCutPending = true;
       }
       if (_consecutiveDoorCuts >= 8) {
-        _recoveryPending = false;
-        _lastPauseCause = PauseCause.autoStop;
-        _playIntentActive = false;
-        _autoStopAt = DateTime.now();
-        _probationActive = false;
-        _probationCandidateKey = null;
-        Observability.instance.log(
-          'berhenti-otomatis',
-          'sebab=potong-beruntun potongan=$_consecutiveDoorCuts '
-              'asli=$_consecutiveFailures jalur=gapless',
-        );
-        notices.add(l10n.noticeAutoStop);
-        await _player.stop();
-        _consecutiveFailures = 0;
-        _consecutiveDoorCuts = 0;
+        await _stopAfterDoorCutRun('gapless');
         return;
       }
     } else {
