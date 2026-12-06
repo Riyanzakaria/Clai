@@ -267,6 +267,7 @@ void main() {
       expect(find.text('Lihat'), findsNothing);
       await tester.runAsync(() async {
         await tester.tap(find.byTooltip('Tutup'));
+        expect(c.hasAnnouncement, isFalse);
         await Future<void>.delayed(const Duration(milliseconds: 300));
       });
       await tester.pump();
@@ -287,6 +288,7 @@ void main() {
       expect(find.text('Lihat'), findsOneWidget);
       await tester.runAsync(() async {
         await tester.tap(find.text('Lihat'));
+        expect(c.hasAnnouncement, isFalse);
         await Future<void>.delayed(const Duration(milliseconds: 300));
       });
       await tester.pumpAndSettle();

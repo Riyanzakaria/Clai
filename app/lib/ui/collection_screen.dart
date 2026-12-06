@@ -142,42 +142,59 @@ typedef CollectionMeta = ({
   Map<String, Duration?> playlistDurations,
 });
 
-Future<CollectionMeta> loadCollectionMeta(
+sealed class CollectionMetaResult {
+  const CollectionMetaResult();
+}
+
+final class CollectionMetaLoaded extends CollectionMetaResult {
+  final CollectionMeta value;
+  const CollectionMetaLoaded(this.value);
+}
+
+final class CollectionMetaUnavailable extends CollectionMetaResult {
+  const CollectionMetaUnavailable();
+}
+
+Future<CollectionMetaResult> loadCollectionMeta(
   AppDb db,
   List<PlaylistInfo> playlists,
   List<SavedItemInfo> artists,
 ) async {
-  final union = <TrackKey, Track>{};
-  for (final t in await db.likedTracks()) {
-    union[t.key] = t;
-  }
-  final playlistDurations = <String, Duration?>{};
-  for (final pl in playlists) {
-    final tracks = await db.playlistTracks(pl.id);
-    playlistDurations[pl.id] = playlistTotalDuration(tracks);
-    for (final t in tracks) {
+  try {
+    final union = <TrackKey, Track>{};
+    for (final t in await db.likedTracks()) {
       union[t.key] = t;
     }
-  }
-  final tracks = union.values.toList();
-  final artistCounts = <String, int>{};
-  for (final a in artists) {
-    final want = a.title.trim().toLowerCase();
-    var n = 0;
-    for (final t in tracks) {
-      if (t.artistIds.contains(a.id) ||
-          primaryArtistName(t.artistNames).trim().toLowerCase() == want) {
-        n++;
+    final playlistDurations = <String, Duration?>{};
+    for (final pl in playlists) {
+      final tracks = await db.playlistTracks(pl.id);
+      playlistDurations[pl.id] = playlistTotalDuration(tracks);
+      for (final t in tracks) {
+        union[t.key] = t;
       }
     }
-    artistCounts[a.id] = n;
+    final tracks = union.values.toList();
+    final artistCounts = <String, int>{};
+    for (final a in artists) {
+      final want = a.title.trim().toLowerCase();
+      var n = 0;
+      for (final t in tracks) {
+        if (t.artistIds.contains(a.id) ||
+            primaryArtistName(t.artistNames).trim().toLowerCase() == want) {
+          n++;
+        }
+      }
+      artistCounts[a.id] = n;
+    }
+    return CollectionMetaLoaded((
+      songs: tracks.length,
+      lastPlayed: await db.playlistLastPlayed(),
+      artistCounts: artistCounts,
+      playlistDurations: playlistDurations,
+    ));
+  } catch (_) {
+    return const CollectionMetaUnavailable();
   }
-  return (
-    songs: tracks.length,
-    lastPlayed: await db.playlistLastPlayed(),
-    artistCounts: artistCounts,
-    playlistDurations: playlistDurations,
-  );
 }
 
 /// Koleksi (PRD 5.6) — Gelombang 2 (8048), komposisi papan Stitch;
@@ -204,7 +221,7 @@ class _CollectionScreenState extends ConsumerState<CollectionScreen> {
   String _tab = 'semua';
   String _filter = '';
   String _sort = 'terbaru';
-  Future<CollectionMeta>? _metaFuture;
+  Future<CollectionMetaResult>? _metaFuture;
   String _metaSig = '';
 
   bool get _filtering => _filter.isNotEmpty;
@@ -266,41 +283,47 @@ class _CollectionScreenState extends ConsumerState<CollectionScreen> {
             ),
             Padding(
               padding: const EdgeInsets.fromLTRB(20, 2, 20, 6),
-              child: FutureBuilder<CollectionMeta>(
+              child: FutureBuilder<CollectionMetaResult>(
                 future: _metaFuture,
-                builder: (context, snap) => Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    // Numeral editorial (Ronde 8083, "Koleksi — Perbaikan"):
-                    // angka BESAR font tampilan = jumlah lagu NYATA koleksi (gabungan
-                    // suka ∪ playlist dari agregat DB yang sama). Selagi
-                    // agregat dimuat tampil kosong — perilaku garis statistik
-                    // sebelumnya; angka 0 hanya tampil bila koleksi memang
-                    // kosong, bukan sebagai penampung muat.
-                    Text(
-                      snap.hasData ? '${snap.data!.songs}' : '',
-                      style: heroStyle(40),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      snap.hasData
-                          ? collectionSummaryLine(
-                              l,
-                              songs: snap.data!.songs,
-                              playlists: lib.playlists.length,
-                              albums: lib.savedAlbums.length,
-                            )
-                          : '',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        color: ClaiColors.inkSecondary,
-                        fontSize: 13,
-                        height: 1.4,
+                builder: (context, snap) {
+                  final meta = switch (snap.data) {
+                    CollectionMetaLoaded(:final value) => value,
+                    _ => null,
+                  };
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      // Numeral editorial (Ronde 8083, "Koleksi — Perbaikan"):
+                      // angka BESAR font tampilan = jumlah lagu NYATA koleksi (gabungan
+                      // suka ∪ playlist dari agregat DB yang sama). Selagi
+                      // agregat dimuat tampil kosong — perilaku garis statistik
+                      // sebelumnya; angka 0 hanya tampil bila koleksi memang
+                      // kosong, bukan sebagai penampung muat.
+                      Text(
+                        meta != null ? '${meta.songs}' : '',
+                        style: heroStyle(40),
                       ),
-                    ),
-                  ],
-                ),
+                      const SizedBox(height: 2),
+                      Text(
+                        meta != null
+                            ? collectionSummaryLine(
+                                l,
+                                songs: meta.songs,
+                                playlists: lib.playlists.length,
+                                albums: lib.savedAlbums.length,
+                              )
+                            : '',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: ClaiColors.inkSecondary,
+                          fontSize: 13,
+                          height: 1.4,
+                        ),
+                      ),
+                    ],
+                  );
+                },
               ),
             ),
             Padding(
@@ -353,16 +376,23 @@ class _CollectionScreenState extends ConsumerState<CollectionScreen> {
             ),
             const SizedBox(height: 6),
             Expanded(
-              child: FutureBuilder<CollectionMeta>(
+              child: FutureBuilder<CollectionMetaResult>(
                 future: _metaFuture,
-                builder: (context, snap) => switch (_tab) {
-                  'albums' => _albumsView(lib),
-                  'artists' => _artistsView(lib, snap.data),
-                  'liked' => _likedBody(),
-                  'local' => const LocalFilesBody(),
-                  'downloads' => DownloadsBody(onGoSearch: widget.onGoSearch),
-                  'playlists' => _playlistsView(lib, snap.data),
-                  _ => _semuaView(lib, snap.data),
+                builder: (context, snap) {
+                  final meta = switch (snap.data) {
+                    CollectionMetaLoaded(:final value) => value,
+                    _ => null,
+                  };
+                  return switch (_tab) {
+                    'albums' => _albumsView(lib),
+                    'artists' => _artistsView(lib, meta),
+                    'liked' => _likedBody(),
+                    'local' => const LocalFilesBody(),
+                    'downloads' =>
+                      DownloadsBody(onGoSearch: widget.onGoSearch),
+                    'playlists' => _playlistsView(lib, meta),
+                    _ => _semuaView(lib, meta),
+                  };
                 },
               ),
             ),

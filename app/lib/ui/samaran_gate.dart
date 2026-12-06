@@ -4,7 +4,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../app.dart';
 import '../core/clai_icons.dart';
 import '../core/tokens.dart';
-import '../data/app_db.dart';
 import '../l10n/l10n.dart';
 
 /// Gerbang penjelas Mode Samaran (Ronde 8079, maket S1 yang diterima
@@ -15,19 +14,15 @@ import '../l10n/l10n.dart';
 /// berbeda perilaku: menyalakan Samaran menampilkan lembar penjelas
 /// DULU; "Aktifkan Samaran" di lembar yang menyalakan; "Batal" menutup
 /// dan Samaran tetap mati. Mematikan tidak pernah menampilkan lembar.
-/// Centang "Jangan tampilkan lagi" menulis pref
-/// [AppDb.prefTasteSamaranHowSeen]; sesudah itu pengaktifan langsung
-/// tanpa lembar di kedua pintu. Keadaan Samaran sendiri tetap SATU
-/// sumber (`TasteService`, doktrin 8074) — gerbang ini hanya mengatur
-/// jalan menyalanya, tidak memegang keadaan kedua.
+/// Centang "Jangan tampilkan lagi" dicatat oleh TasteService; sesudah
+/// itu pengaktifan langsung tanpa lembar di kedua pintu. Keadaan dan
+/// pilihan penjelas tinggal bersama di pemilik keadaan selera tersebut.
 Future<void> requestSamaranOn(BuildContext context, WidgetRef ref) async {
   final taste = ref.read(tasteServiceProvider);
   if (taste.samaranOn) return;
-  final db = ref.read(appDbProvider);
-  final seen =
-      await db.pref<bool>(AppDb.prefTasteSamaranHowSeen) ?? false;
-  if (seen) {
-    await taste.setSamaran(true);
+  await taste.ensureLoaded();
+  if (taste.samaranHowSeen) {
+    taste.setSamaran(true);
     return;
   }
   if (!context.mounted) return;
@@ -41,7 +36,7 @@ Future<void> requestSamaranOn(BuildContext context, WidgetRef ref) async {
     ),
     builder: (sheetContext) => const _SamaranHowSheet(),
   );
-  if (activate == true) await taste.setSamaran(true);
+  if (activate == true) taste.setSamaran(true);
 }
 
 /// Jalan saklar Selera kamu: nilai true lewat gerbang penjelas, nilai
@@ -129,13 +124,11 @@ class _SamaranHowSheetState extends ConsumerState<_SamaranHowSheet> {
             ),
             const SizedBox(height: 8),
             FilledButton(
-              onPressed: () async {
+              onPressed: () {
                 if (_dontShow) {
-                  await ref
-                      .read(appDbProvider)
-                      .setPref(AppDb.prefTasteSamaranHowSeen, true);
+                  ref.read(tasteServiceProvider).markSamaranHowSeen();
                 }
-                if (context.mounted) Navigator.of(context).pop(true);
+                Navigator.of(context).pop(true);
               },
               child: Text(l.samaranHowActivate),
             ),
