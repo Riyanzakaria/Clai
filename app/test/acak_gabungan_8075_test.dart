@@ -456,18 +456,6 @@ void main() {
       if (await dir.exists()) await dir.delete(recursive: true);
     });
 
-    void stageUpcomingWithoutPlayback(List<Track> tracks) {
-      handler.engine.playContext(
-        PlayContext(kind: 'playlist', label: 'Uji', tracks: tracks),
-        0,
-      );
-      // Shuffle mutations still exercise the real handler and preference
-      // writes; without a current track tail sync exits before AudioPlayer.load.
-      handler.engine
-        ..current = null
-        ..continuation = List.of(tracks);
-    }
-
     Widget tree() => ProviderScope(
           overrides: [
             appDbProvider.overrideWithValue(db),
@@ -509,11 +497,18 @@ void main() {
       await tester.runAsync(() async {
         await db.setPref('playback.shuffle', false);
         await db.setPref('playback.smartShuffle', false);
-        stageUpcomingWithoutPlayback([
-          t('cycle-1', artist: 'A'),
-          t('cycle-2', artist: 'B'),
-          t('cycle-3', artist: 'C'),
-        ]);
+        handler.engine.playContext(
+          PlayContext(
+            kind: 'playlist',
+            label: 'Siklus',
+            tracks: [
+              t('cycle-1', artist: 'A'),
+              t('cycle-2', artist: 'B'),
+              t('cycle-3', artist: 'C'),
+            ],
+          ),
+          0,
+        );
         expect(handler.engine.shuffle, ShuffleMode.off);
 
         await dispatchShuffleTap(handler.engine.shuffle, handler);
@@ -535,7 +530,14 @@ void main() {
 
     testWidgets('kartu Acak menampilkan lencana & progres hanya saat cerdas',
         (tester) async {
-      stageUpcomingWithoutPlayback([t('card-1'), t('card-2')]);
+      handler.engine.playContext(
+        PlayContext(
+          kind: 'playlist',
+          label: 'Kartu',
+          tracks: [t('card-1'), t('card-2')],
+        ),
+        0,
+      );
       await tester.pumpWidget(queueTree());
       await tester.pumpAndSettle();
       final l10n = AppLocalizations.of(
@@ -587,7 +589,8 @@ void main() {
             t('w$i', artist: 'Artis ${i % 4}'),
         ];
         handler.engine.shuffle = ShuffleMode.pure;
-        stageUpcomingWithoutPlayback(tracks);
+        handler.engine.playContext(
+            PlayContext(kind: 'playlist', label: 'P', tracks: tracks), 0);
         await tester.pumpWidget(tree());
         await tester.tap(find.text('buka panel'));
         for (var i = 0; i < 60; i++) {
