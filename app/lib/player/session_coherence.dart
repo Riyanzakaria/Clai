@@ -39,7 +39,7 @@ class SessionCoherenceWatchdog {
   int? _frozenPositionMs;
   bool _frozenFired = false;
 
-  // Amendemen-2 (Faset 2): kunci pemilik akumulasi episode idle dan
+  // Kunci pemilik akumulasi episode idle dan
   // beku. Episode berbasis posisi saja tidak bisa membedakan dua
   // trek berbeda yang sama-sama duduk di posisi yang sama (0):
   // trek mati kedua mewarisi episode trek pertama yang sudah
@@ -73,7 +73,7 @@ class SessionCoherenceWatchdog {
     bool playIntentActive = false,
     bool processingLoadingOrBuffering = false,
     bool loadInFlight = false,
-    // Amendemen-2 (Faset 2): identitas trek terkomit saat ini.
+    // Identitas trek terkomit saat ini.
     // Bila berbeda dari kunci pemilik akumulasi episode idle/beku,
     // akumulasi itu direset di awal umpan ini — episode adalah
     // milik trek, bukan milik posisi. Bawaan null = pemanggil

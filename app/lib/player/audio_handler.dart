@@ -70,7 +70,7 @@ class _AttributedError implements Exception {
   final bool isDoorCut;
   final bool userCommand;
 
-  /// Amendemen-2b (D-B): penanda serah-terima kepala perintah —
+  /// Penanda serah-terima kepala perintah —
   /// tangga trek ini BARU SAJA dihabiskan penuh oleh perintah
   /// kepala, jadi pemulihan melewati cabang coba-lagi dan cabang
   /// kemajuan-tangga (keduanya hanya akan membakar tangga yang
@@ -518,7 +518,7 @@ Set<TrackKey> collectSnapshotKeys(Map<String, Object?> snap) {
   return keys;
 }
 
-/// Amendemen-2b (D-C): rantai pencatat pemasangan pada future
+/// Rantai pencatat pemasangan pada future
 /// setAudioSource. Mendaftarkan future penetapan pemasangan
 /// (sukses ATAU galat) di [registry] untuk [player] selama
 /// pemasangan terbang; entri dibersihkan saat future-nya
@@ -2565,7 +2565,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   /// percobaan tangga yang asli atas trek yang sama.
   String? _doorCutCurrentKey;
 
-  /// Amendemen-2b (D-A cacat i): kunci-kunci yang SUDAH terpotong
+  /// Kunci-kunci yang SUDAH terpotong
   /// di episode berjalan. Kemajuan pemulihan tidak pernah
   /// membangun kandidat yang kuncinya ada di himpunan ini — ia
   /// mengonsumsinya dan melompat ke kandidat berikut — sehingga
@@ -2585,7 +2585,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   String? _probationCandidateKey;
   bool _probationCutPending = false;
 
-  /// Amendemen-1 §3.3 (kaki kebangkitan terminal): trek tertahan
+  /// Kaki kebangkitan terminal: trek tertahan
   /// yang melahirkan keadaan akhir antrean potongan — kandidat
   /// fallback penggerak percobaan. Dicatat oleh
   /// [_enterDoorCutQueueEndedTerminal] saat terminal berjalan;
@@ -2626,7 +2626,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   Track? _lastCommittedTrack;
   final Map<AudioPlayer, ({String trackKey, int gen})> _playerOwners = {};
 
-  /// Amendemen-2b (D-C): penetapan pemasangan per pemain — future
+  /// Penetapan pemasangan per pemain — future
   /// penetapan (sukses ATAU galat) dari setAudioSource terakhir
   /// yang masih terbang pada pemain itu, dicatat oleh
   /// trackedInstall di situs tunggu gapless [_buildSource].
@@ -2636,8 +2636,8 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   /// just_audio, jadi setAudioSource berikutnya mengantre di
   /// belakangnya dan tidak pernah mencapai platform selama yang
   /// pertama tertunda. Situs crossfade sengaja TIDAK dicatat:
-  /// biseksi R6/R6b + proba DC-P4 membuktikan antrean pemain
-  /// keluar bukan mekanismenya di mode itu.
+  /// terbukti di bangku bahwa antrean pemain keluar bukan
+  /// mekanismenya di mode itu.
   final Map<AudioPlayer, Future<void>> _installInFlight = {};
 
   /// Ronde 8092 D2 (R8b): perintah putar eksplisit = episode baru —
@@ -3119,7 +3119,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     _reconcileFailedPlayCommand(attempted: attempted);
   }
 
-  /// Amendemen-2b (D-B): kelas galat senyap pada tangkapan kepala
+  /// Kelas galat senyap pada tangkapan kepala
   /// perintah — interupsi, supersesi, dan potongan pintu memang
   /// bukan kegagalan putar; kontrak perintah menanganinya tanpa
   /// penghitungan apa pun.
@@ -3129,7 +3129,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       e is DirectSuperseded ||
       e is _SuspectDoorCut;
 
-  /// Amendemen-2b (D-B): serah-terima kepala perintah. Galat
+  /// Serah-terima kepala perintah. Galat
   /// kehabisan tangga dari sebuah perintah kepala (playTracks,
   /// radio, enqueue dari diam, jumpTo, sesi pulih) adalah SATU
   /// galat fisik yang sudah terbukti penuh — semua anak tangga
@@ -3158,9 +3158,9 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     );
   }
 
-  /// Amendemen-2b (D-B): perutean galat tangkapan kepala perintah
+  /// Perutean galat tangkapan kepala perintah
   /// crossfade — kelas senyap tetap ke kontrak perintah
-  /// ([_handleXfCommandFailure], INV-4 utuh); galat kehabisan
+  /// ([_handleXfCommandFailure], yang tidak berubah); galat kehabisan
   /// tangga diserahterimakan ke ekonomi pemulihan.
   void _routeXfCommandHeadFailure(
     Object e,
@@ -3776,7 +3776,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
             p.processingState == ProcessingState.loading ||
             p.processingState == ProcessingState.buffering,
         loadInFlight: loadInFlight,
-        // Amendemen-2 (Faset 2): episode koherensi dikunci ke
+        // Episode koherensi dikunci ke
         // trek terkomit — pergantian trek mempersenjatai ulang
         // episode idle/beku untuk pemilik barunya.
         trackKey: engine.current?.key.toString(),
@@ -3793,7 +3793,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         // dan tidak ada sebab jeda — tidak ada pengawas lain yang
         // melihat keadaan ini (semua mensyaratkan playing).
         final frozenCur = engine.current;
-        // Amendemen-2 (Faset 4): trek lahir-dari-potongan tidak
+        // Trek lahir-dari-potongan tidak
         // pernah dicoba — atribusinya dialihkan penjaga bersama
         // (keadaan akhir antrean / coba-asli), bukan kegagalan
         // asli pemain-beku.
@@ -3815,7 +3815,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         }
       } else if (fault == CoherenceFault.stuckIdle) {
         final stuckCur = engine.current;
-        // Amendemen-2 (Faset 4): penjaga bersama yang sama seperti
+        // Penjaga bersama yang sama seperti
         // cabang beku-jeda di atas.
         if (stuckCur == null ||
             !_routeCutCurrentWatchdogAttribution(stuckCur)) {
@@ -3920,13 +3920,13 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
               // jaringan terbukti dicurigai untuk trek daring ini.
               networkSuspect: networkSuspect,
             );
-      // Ronde Pintu: tembakan pengawas atas trek yang LAHIR dari
+      // Tembakan pengawas atas trek yang LAHIR dari
       // potongan pintu bukan episode macet baru — trek itu tidak
       // pernah dicoba sama sekali; keheningannya adalah sisa
       // potongan, bukan macet muat. Keputusan pengalihannya kini
       // hidup di _routeCutCurrentWatchdogAttribution dan dipakai
       // bersama SEMUA sumber atribusi pengawas di tik ini
-      // (loading, beku-jeda, idle-macet — Amendemen-2 Faset 4).
+      // (loading, beku-jeda, idle-macet).
       final fireCur = engine.current;
       if (loadingStage != LoadingStage.none &&
           fireCur != null &&
@@ -4332,7 +4332,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   /// menyalakan putar WAJIB memeriksa ini (Ronde Bug Notifikasi): setAudioSource
   /// yang gagal dapat meninggalkan sumber RUSAK tetap terpasang di pemain,
   /// jadi `audioSource == null` BUKAN bukti kegagalan yang bisa diandalkan.
-  /// Amendemen-2b (D-C): tunggu penetapan pemasangan yang sedang
+  /// Tunggu penetapan pemasangan yang sedang
   /// terbang pada [player], dibatasi [deadline] (bawaan: tenggat
   /// langkah pemulihan yang dinilai segar). Timeout dilempar
   /// sebagai [_RecoveryStepTimeout] yang ditagih ke [wedgedKey] —
@@ -4359,7 +4359,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     int? gen,
     bool firstOnly = false,
     bool userCommand = false,
-    // Amendemen-2b (D-B): situs kepala perintah yang menyerahkan
+    // Situs kepala perintah yang menyerahkan
     // kegagalannya ke ekonomi pemulihan butuh objek galatnya —
     // [onBuildFailed] dipanggil HANYA di cabang gagal-asli di
     // bawah (kelas senyap tidak memanggilnya), dan notis gagal
@@ -4767,14 +4767,14 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
           ? engine.effectiveQueue.indexWhere((x) => x.key == t.key)
           : -1;
       if (dir == IndexTransitionDirection.backward || effIdx < 0) {
-        // Amendemen-2b (D-A cacat ii): di tengah episode pemulihan,
+        // Di tengah episode pemulihan,
         // pemain tidak dapat bergerak mundur secara sah —
         // pemulihanlah yang memilikinya. Seluruh bookkeeping cabang
         // ini (restorePlayed, mediaItem, stempel, jangkar ulang,
         // reset penghitung) adalah derau dari sumber yang sedang
         // dibangun ulang di sekelilingnya; cabang kembali dini
         // (kepala pengukuran-jeda di atas sudah berjalan). Terbukti
-        // di probe N2: cabang ini me-reset kedua penghitung TANPA
+        // di bangku: cabang ini me-reset kedua penghitung TANPA
         // SYARAT di tengah pemulihan dan mengjangkar-ulang trek
         // yang baru terhitung gagal, sehingga potret terminal
         // membaca asli=0.
@@ -4809,7 +4809,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         unawaited(_maybeRefill());
         return;
       }
-      // Item A (bukti bangku W1/W2): di tengah episode pemulihan,
+      // Di tengah episode pemulihan,
       // transisi indeks MAJU pun tidak boleh menyelaraskan engine.
       // Bangun ulang milik pemulihan menukar potret jendela SEBELUM
       // pemasangannya berkomit, jadi peristiwa indeks dari sumber
@@ -4841,7 +4841,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       mediaItem.add(_toMediaItem(t));
       _stampTrackStarted(t.key);
       _lastPosition = Duration.zero;
-      // Amendemen-2b (D-A cacat ii): reset penghitung, pembersihan
+      // Reset penghitung, pembersihan
       // upaya/ajuan tangga untuk kunci masuk, dan jangkar ulang
       // terkomit HANYA berjalan di luar episode pemulihan. Di
       // tengah pemulihan peristiwa indeks tidak boleh menghapus
@@ -5135,7 +5135,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         return;
       }
       if (engine.effectiveQueue.isEmpty) {
-        // Amendemen-1 §3.3: antrean kosong dan isi ulang tidak
+        // Antrean kosong dan isi ulang tidak
         // menambah apa pun BUKAN akhir jalan penggerak — kandidat
         // fallback rancangan adalah trek tertahan yang melahirkan
         // keadaan akhir antrean (engine.current itu sendiri),
@@ -5719,9 +5719,9 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
           );
           if (superseded()) throw const _Superseded(); // titik komit generasi
           _playerOwners[player] = (trackKey: t.key.toString(), gen: pinnedGen);
-          // Amendemen-2b (D-C): situs crossfade TIDAK dibungkus
-          // trackedInstall — biseksi R6/R6b + proba DC-P4
-          // membuktikan antrean pemasangan pemain keluar bukan
+          // Situs crossfade TIDAK dibungkus
+          // trackedInstall — terbukti di bangku bahwa antrean
+          // pemasangan pemain keluar bukan
           // mekanisme penyakitnya di mode ini, dan penantian
           // penyelesaiannya justru mengimpor perubahan keadaan
           // yang tidak ada di garis waktu perangkat. Hanya
@@ -6373,20 +6373,20 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       engine.noteSkipped(cur);
     }
     _xfCancelPreload();
-    // Amendemen-2b (D-C) — tunggu penetapan pemasangan TIDAK
-    // dipasang di jalur crossfade: probe DC-P4 membuktikan
+    // Tunggu penetapan pemasangan TIDAK
+    // dipasang di jalur crossfade: terbukti di bangku bahwa
     // panggilan kontrol pada pemain yang terjepit aktivasi tetap
     // selesai dan pemasangan pemain sehat tidak ikut terjepit,
-    // dan gerbang R6/R6b membuktikan tunggu di sini merusak
+    // dan terbukti pula di bangku bahwa tunggu di sini merusak
     // ekonomi tenggat langkah (kemajuan yang menunggu penetapan
     // mengimpor reklasifikasi cap yang lahir dari penetapan itu,
     // sehingga pengikut dipotong di pintu alih-alih dicoba pada
     // tenggatnya). Antrean se-pemain di jalur ini diserap
     // tenggat langkah yang sudah ada; tunggu hanya berlaku di
-    // kemajuan gapless, tempat penyakitnya terbukti (N3b).
+    // kemajuan gapless, tempat penyakitnya terbukti.
     Track? next;
     if (stepDeadline != null) {
-      // Amendemen-2b (D-A cacat i, lapis 1+2): seleksi mode
+      // Seleksi mode
       // pemulihan — tidak pernah melilit, tidak pernah memilih
       // kunci yang sudah terpotong di episode ini. Isi-ulang
       // autoplay berjalan dulu (satu-satunya pasokan segar yang
@@ -6433,9 +6433,9 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     if (next == null) {
       await _xfResetPlayers();
       if (entryGen != _playGen) return;
-      // Item C: dalam kemajuan PEMULIHAN di episode yang memuat
+      // Dalam kemajuan PEMULIHAN di episode yang memuat
       // potongan pintu, pemberitahuan akhir antrean dimiliki
-      // keadaan akhir antrean F3 yang akan berjalan lewat penjaga
+      // keadaan akhir antrean yang akan berjalan lewat penjaga
       // pengawas atas trek lahir-potongan — memancarkannya di
       // sini juga membuatnya terbit dua kali untuk satu episode.
       // Episode asli murni (tanpa potongan) tetap berbicara di
@@ -6696,7 +6696,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       );
       if (gen != _playGen) return; // dikalahkan ketukan lebih baru
       if (!built && buildFailure != null) {
-        // Amendemen-2b (D-B): kepala gagal-cepat diserahterimakan
+        // Kepala gagal-cepat diserahterimakan
         // ke ekonomi pemulihan — bukan kematian senyap rekonsiliasi.
         _handOffCommandHeadFailure(buildFailure!, attempted: cur, gen: gen);
         return;
@@ -7459,7 +7459,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
           await _xfPlayCurrent(target, gen: gen);
           xfOk = true;
         } catch (e, st) {
-          // Amendemen-2b (D-B): serah-terima hanya untuk lompatan
+          // Serah-terima hanya untuk lompatan
           // pengguna yang eksplisit (kepala perintah). Lompatan
           // dari penyelesaian trek adalah kemajuan otonom —
           // kontrak perintahnya berlaku seperti sebelumnya.
@@ -8353,7 +8353,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   }
 
   // ---------------- pemulihan L-10 ----------------
-  /// Ronde Pintu: kemajuan milik pemulihan untuk mode gapless —
+  /// Kemajuan milik pemulihan untuk mode gapless —
   /// padanan pemulihan dari lompatan crossfade, dibangun dari
   /// jangkar, BUKAN perintah pengguna: tidak menyatakan ulang niat,
   /// tidak menggerakkan jangkar lompatan, dan kegagalan bangunnya
@@ -8370,7 +8370,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     if (engine.effectiveQueue.isEmpty && engine.autoplayActive) {
       await _maybeRefill();
     }
-    // Amendemen-2b (D-C): sebelum engine bergerak, tunggu
+    // Sebelum engine bergerak, tunggu
     // penetapan pemasangan yang sedang terbang pada pemain ini.
     // Tanpa tunggu ini, bangun penerus mengantre di belakang
     // pemasangan kepala yang terjepit di inisialisasi aktivasi
@@ -8387,7 +8387,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       );
     }
     final prev = engine.current;
-    // Amendemen-2b (D-A cacat i, lapis 1+2): kemajuan tidak pernah
+    // Kemajuan tidak pernah
     // MELILIT dan tidak pernah membangun kunci yang sudah
     // terpotong di episode ini. Antrean efektif kosong → keadaan
     // akhir antrean TANPA memanggil penyeleksi (penyeleksilah
@@ -8398,9 +8398,9 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     Track next;
     while (true) {
       if (engine.effectiveQueue.isEmpty) {
-        // Item C: sama seperti jalur crossfade — di episode yang
+        // Sama seperti jalur crossfade — di episode yang
         // memuat potongan pintu, pemberitahuan akhir antrean
-        // dimiliki keadaan akhir antrean F3, bukan kemajuan ini.
+        // dimiliki keadaan akhir antrean, bukan kemajuan ini.
         if (_doorCutKeysThisEpisode.isEmpty) {
           notices.add(l10n.noticeQueueEnded);
         }
@@ -8482,7 +8482,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     return true;
   }
 
-  /// Ronde Pintu: keadaan akhir antrean untuk trek yang lahir dari
+  /// Keadaan akhir antrean untuk trek yang lahir dari
   /// potongan pintu dan tidak pernah dicoba — antrean sesungguhnya
   /// habis di trek ini. Episode dicatat sebagai berhenti-otomatis
   /// agar penggerak percobaan terjadwal mencobanya secara asli dalam
@@ -8493,7 +8493,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   Future<void> _enterDoorCutQueueEndedTerminal(Track stuck) async {
     _recoveryPending = false;
     _doorCutCurrentKey = null;
-    // Kandidat fallback penggerak percobaan (§3.3): trek tertahan
+    // Kandidat fallback penggerak percobaan: trek tertahan
     // ini sendiri — satu-satunya trek yang belum pernah dicoba
     // saat antrean efektif kosong.
     _doorCutTerminalTrack = stuck;
@@ -8520,7 +8520,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     } catch (_) {}
   }
 
-  /// Ronde Pintu: cap di balik potongan yang melahirkan trek aktif
+  /// Cap di balik potongan yang melahirkan trek aktif
   /// sudah menua — coba treknya secara asli lewat bangun otonom mode
   /// ini (pintu tidak dihormati: tidak ada cap segar yang tersisa).
   /// Tidak ditunggu dari tik dan tidak berjalan di bawah pemulihan:
@@ -8716,7 +8716,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     }
     final recoveryGen = _playGen;
     final isDoorCut = attr?.isDoorCut ?? false;
-    // Amendemen-2b (D-B): kiriman serah-terima kepala perintah
+    // Kiriman serah-terima kepala perintah
     // melewati cabang coba-lagi dan cabang kemajuan-tangga —
     // tangganya baru saja dihabiskan penuh oleh perintah — dan
     // masuk langsung ke blok penghitungan di bawah.
@@ -8730,7 +8730,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     // dan kemajuan di bawah sama-sama diawasi tenggat ini.
     final stepDeadline = _recoveryStepDeadline;
     if (_xfMode) {
-      // Amendemen-2b (D-D): kiriman potongan mencatat kind
+      // Kiriman potongan mencatat kind
       // keluarganya ('pemulihan-potong'); kind asli eksklusif
       // untuk atribusi asli.
       Observability.instance.log(
@@ -8813,7 +8813,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       }
       return;
     }
-    // Amendemen-2b (D-D): sama seperti cabang crossfade di atas —
+    // Sama seperti cabang crossfade di atas —
     // kiriman potongan mencatat 'pemulihan-potong', kind
     // 'player-error' eksklusif untuk atribusi asli. (Indentasi
     // panggilan log pada cabang else SENGAJA dipertahankan persis
@@ -8856,7 +8856,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         unawaited(reassertVisualizer());
         return;
       }
-      // Amendemen-2b lanjutan (Item A): bangun ulang kembali false
+      // Bangun ulang kembali false
       // TANPA melempar — tersisih di titik komit oleh bangun
       // jendela/indeks yang berjalan bersamaan. Kegagalan yang
       // disampaikan pengawas TIDAK boleh hilang di sini: episode
@@ -8901,7 +8901,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         unawaited(reassertVisualizer());
         return;
       }
-      // Item A: sama seperti cabang coba-lagi di atas — false
+      // Sama seperti cabang coba-lagi di atas — false
       // tanpa lemparan jatuh ke blok penghitungan, bukan kembali
       // senyap yang memarkir sesi.
       if (recoveryGen != _playGen) return;
