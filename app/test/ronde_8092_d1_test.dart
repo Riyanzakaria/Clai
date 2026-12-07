@@ -92,8 +92,16 @@ void main() {
 
     test('gugur total di tangga menandai jangkar; berhasil membersihkan',
         () {
-      expect(count(badan, '_anchorBuildFailedKeys.add(attemptKey);'), 2,
-          reason: 'kedua tangkap galat bangun menandai');
+      // Sejak perbaikan Item A (KTR-027 lanjutan): penanda jangkar
+      // kini ditulis EMPAT kali — di kedua cabang bangun, penanda
+      // ditulis baik oleh tangkap galat (bangun melempar) maupun
+      // oleh jalur false-tanpa-lemparan (bangun tersisih di titik
+      // komit), karena keduanya adalah kegagalan bangun jangkar
+      // yang sama dan episode harus jatuh ke penghitungan, bukan
+      // mencoba membangun jangkar yang sama lagi.
+      expect(count(badan, '_anchorBuildFailedKeys.add(attemptKey);'), 4,
+          reason: 'kedua tangkap galat bangun + kedua jalur false '
+              'tanpa lemparan menandai');
       expect(count(badan, '_anchorBuildFailedKeys.remove(attemptKey);'), 2,
           reason: 'kedua bangun berhasil membersihkan penanda');
     });
@@ -101,9 +109,11 @@ void main() {
     test('batas maks satu bangun-jangkar per episode: jangkar beracun '
         'jatuh ke jalur lewati biasa', () {
       // Sesudah kedua cabang bangun (yang berpenjaga anchorPoisoned),
-      // aliran mencapai penghitung gagal beruntun + skipToNext yang
-      // sama seperti jalur lewati biasa.
-      final lewatiAt = badan.indexOf('await skipToNext();');
+      // aliran mencapai penghitung gagal beruntun + kemajuan yang
+      // sama seperti jalur lewati biasa. Kemajuan pemulihan gapless
+      // kini milik pemulihan sendiri (bangun dari jangkar), bukan
+      // perintah lewati publik.
+      final lewatiAt = badan.indexOf('await _gaplessAdvanceForRecovery(');
       expect(lewatiAt, greaterThan(badan.indexOf('!anchorPoisoned')));
       expect(badan, contains('noticeSkippedUnplayable'));
       expect(badan, contains('_consecutiveFailures++;'));

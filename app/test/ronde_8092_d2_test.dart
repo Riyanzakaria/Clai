@@ -201,8 +201,8 @@ void main() {
         'Future<void> pause() async',
       );
       expect(sys, contains('_lastPauseCause = PauseCause.system;'));
-      expect(count(recovery, '_lastPauseCause = PauseCause.autoStop;'), 2,
-          reason: 'kedua cabang berhenti-otomatis menandai sebabnya');
+      expect(count(recovery, '_lastPauseCause = PauseCause.autoStop;'), 4,
+          reason: 'auto-stop biasa + kedua jalur reset kunci probation');
     });
 
     test('enum memuat semua sebab yang disyaratkan', () {

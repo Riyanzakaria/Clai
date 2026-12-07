@@ -329,8 +329,13 @@ void main() {
           reason: 'saringan interupsi mendahului semua cabang pemulihan');
       // Coba-ulang crossfade tetap lewat _xfPlayCurrent (yang kini
       // menaiki tangga di dalamnya; sejak 8116 dengan honorDoor: false
-      // — bangun pemulihan tidak dipotong di pintu tangga).
-      expect(body, contains('await _xfPlayCurrent(cur, honorDoor: false);'));
+      // — bangun pemulihan tidak dipotong di pintu tangga). Sejak
+      // amendemen pintu (F1) coba-ulang ini dibungkus tenggat
+      // langkah pemulihan (.timeout(stepDeadline)) — pengawasan
+      // langkah milik pemulihan; target panggil dan semantik
+      // honorDoor: false tidak berubah.
+      expect(body,
+          contains('await _xfPlayCurrent(cur, honorDoor: false).timeout(stepDeadline);'));
     });
   });
 }

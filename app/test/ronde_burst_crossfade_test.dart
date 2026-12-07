@@ -455,7 +455,7 @@ void main() {
 
     test(
         'skipToNext mengklaim ++_playGen sebelum if (_xfMode) dan memanggil '
-        '_xfSkipNextCore(gen: gen); _xfSkipNext() utuh; _xfSkipPrevious riwayat mengklaim ++_playGen',
+        '_xfSkipNextCore(gen: gen); _xfSkipNext meneruskan tenggat langkah opt-in ke _xfSkipNextCore; _xfSkipPrevious riwayat mengklaim ++_playGen',
         () {
       final skip = bodyBetween(
         handlerSrc,
@@ -467,9 +467,14 @@ void main() {
       expect(claimAt, greaterThanOrEqualTo(0));
       expect(xfAt, greaterThan(claimAt));
       expect(skip, contains('_xfSkipNextCore(gen: gen)'));
+      // Amendemen pintu (F1): _xfSkipNext kini membawa parameter
+      // stepDeadline opt-in yang diteruskan ke _xfSkipNextCore —
+      // jalur panggil publik tanpa tenggat (lewati pengguna)
+      // berperilaku sama seperti sebelumnya (tenggat null = tanpa
+      // timeout); hanya pemulihan yang mengisinya.
       expect(
         handlerSrc,
-        contains('Future<void> _xfSkipNext() async {\n    await _xfSkipNextCore();'),
+        contains('Future<void> _xfSkipNext({Duration? stepDeadline}) async {\n    await _xfSkipNextCore(stepDeadline: stepDeadline);'),
       );
       final xfPrev = bodyBetween(
         handlerSrc,

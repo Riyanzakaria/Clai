@@ -298,7 +298,29 @@ void main() {
           'Future<void> onTaskRemoved');
       expect(count(body, '_rebuildTail(gen: _playGen)'), 2,
           reason: 'coba-ulang URL segar + coba-ulang anak tangga berikutnya');
-      expect(count(body, 'if (!await _rebuildTail(gen: _playGen)) return;'), 2,
+      // Sejak amendemen pintu (F1) kedua coba-ulang pemulihan
+      // dibungkus tenggat langkah (.timeout(stepDeadline)) —
+      // pengawasan langkah milik pemulihan; disiplin generasi
+      // (tanpa ++_playGen, tanpa firstOnly) tidak berubah.
+      // Sejak perbaikan Item A (KTR-027 lanjutan): hasil bangun
+      // ulang ditangkap ke variabel — false TANPA lemparan tidak
+      // lagi kembali senyap (itu memarkir sesi: kegagalan yang
+      // disampaikan pengawas hilang dan jam upaya menerbitkan cap
+      // ulang berkala tanpa kemajuan), melainkan jatuh ke blok
+      // penghitungan sesudah penjaga supersesi generasi. Maksud
+      // kontrak lama tetap utuh: pemulihan yang dikalahkan
+      // generasi yang lebih baru berhenti; yang tidak dikalahkan
+      // tidak boleh menghilang.
+      expect(
+          count(body,
+              'rebuilt = await _rebuildTail(gen: _playGen).timeout(stepDeadline);'),
+          2,
+          reason:
+              'kedua coba-ulang menangkap hasil bangun ulang untuk '
+              'keputusan jatuh-ke-penghitungan Item A');
+      expect(
+          count(body, 'if (recoveryGen != _playGen) return;'),
+          2,
           reason:
               'pemulihan yang dikalahkan berhenti — pemain milik perintah '
               'yang lebih baru, bukan untuk diputar dari sini');
