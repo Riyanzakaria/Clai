@@ -15,6 +15,7 @@ import 'package:clai/player/queue_engine.dart';
 import 'package:clai/providers/music_provider.dart';
 import 'package:clai/player/similarity.dart';
 import 'package:clai/ui/queue_screen.dart';
+import 'package:clai/ui/shuffle_button_state.dart';
 
 /// Ronde 8075 — Panel Acak Gabungan. Kontrak yang dijaga:
 /// (1) fondasi Jujur = siklus tanpa-ulang: dalam satu siklus penuh
@@ -477,6 +478,104 @@ void main() {
           ),
         );
 
+    Widget queueTree() => ProviderScope(
+          overrides: [
+            appDbProvider.overrideWithValue(db),
+            audioHandlerProvider.overrideWithValue(handler),
+          ],
+          child: MaterialApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            locale: const Locale('id'),
+            home: const QueueScreen(),
+          ),
+        );
+
+    testWidgets(
+        'dispatch tombol Player lewat handler menjalankan siklus & menyinkronkan pref',
+        (tester) async {
+      await tester.runAsync(() async {
+        await db.setPref('playback.shuffle', false);
+        await db.setPref('playback.smartShuffle', false);
+        handler.engine.playContext(
+          PlayContext(
+            kind: 'playlist',
+            label: 'Siklus',
+            tracks: [
+              t('cycle-1', artist: 'A'),
+              t('cycle-2', artist: 'B'),
+              t('cycle-3', artist: 'C'),
+            ],
+          ),
+          0,
+        );
+        expect(handler.engine.shuffle, ShuffleMode.off);
+
+        await dispatchShuffleTap(handler.engine.shuffle, handler);
+        expect(handler.engine.shuffle, ShuffleMode.pure);
+        expect(await db.pref<bool>('playback.shuffle'), isTrue);
+        expect(await db.pref<bool>('playback.smartShuffle'), isFalse);
+
+        await dispatchShuffleTap(handler.engine.shuffle, handler);
+        expect(handler.engine.shuffle, ShuffleMode.smart);
+        expect(await db.pref<bool>('playback.shuffle'), isTrue);
+        expect(await db.pref<bool>('playback.smartShuffle'), isTrue);
+
+        await dispatchShuffleTap(handler.engine.shuffle, handler);
+        expect(handler.engine.shuffle, ShuffleMode.off);
+        expect(await db.pref<bool>('playback.shuffle'), isFalse);
+        expect(await db.pref<bool>('playback.smartShuffle'), isFalse);
+      });
+    });
+
+    testWidgets('kartu Acak menampilkan lencana & progres hanya saat cerdas',
+        (tester) async {
+      handler.engine.playContext(
+        PlayContext(
+          kind: 'playlist',
+          label: 'Kartu',
+          tracks: [t('card-1'), t('card-2')],
+        ),
+        0,
+      );
+      await tester.pumpWidget(queueTree());
+      await tester.pumpAndSettle();
+      final l10n = AppLocalizations.of(
+        tester.element(find.byType(QueueScreen)),
+      );
+
+      await tester.runAsync(() => handler.setSmartShuffle(true));
+      await tester.pumpAndSettle();
+      expect(find.byType(ShuffleSmartBadge), findsOneWidget);
+      expect(
+        find.text(l10n.shuffleCardSmartProgress(
+          handler.engine.cyclePlayedCount,
+          handler.engine.cycleTotalCount,
+        )),
+        findsOneWidget,
+      );
+
+      await tester.runAsync(() => handler.setSmartShuffle(false));
+      await tester.pumpAndSettle();
+      expect(find.byType(ShuffleSmartBadge), findsNothing);
+      expect(
+        find.text(l10n.shuffleCycleProgress(
+          handler.engine.cyclePlayedCount,
+          handler.engine.cycleTotalCount,
+        )),
+        findsOneWidget,
+      );
+
+      await tester.runAsync(() => handler.setSmartShuffle(true));
+      await tester.pumpAndSettle();
+      await tester.runAsync(
+        () => dispatchShuffleTap(handler.engine.shuffle, handler),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(ShuffleSmartBadge), findsNothing);
+      expect(find.text(l10n.shuffleCardOffSub), findsOneWidget);
+    });
+
     testWidgets('urutan terlihat di panel == urutan efektif mesin; '
         'saklar cerdas menaikkan mode', (tester) async {
       // Layar tinggi agar daftar urutan panel membangun semua barisnya
@@ -574,7 +673,11 @@ class _FakeProvider implements MusicProvider {
           mimeType: 'audio/mp4',
           expiresAt: DateTime.now().add(const Duration(hours: 1)));
   @override
-  Future<StreamInfo?> resolveMuxedFallback(Track track) async => null;
+  Future<StreamInfo?> resolveMuxedFallback(Track track) async => StreamInfo(
+        url: 'https://example.invalid/${track.id}/muxed',
+        mimeType: 'audio/mp4',
+        expiresAt: DateTime.now().add(const Duration(hours: 1)),
+      );
 }
 
 class _FakeSimilarity implements SimilaritySource {

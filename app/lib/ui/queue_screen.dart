@@ -12,6 +12,7 @@ import '../player/queue_engine.dart' as qe;
 import '../services/ambient_theme.dart';
 import 'glass.dart';
 import 'session_vault_screen.dart';
+import 'shuffle_button_state.dart';
 import 'widgets.dart';
 
 /// Daftar satu seksi antrean yang bisa diurut-ulang (putaran v4, cacat 3).
@@ -745,7 +746,7 @@ class _QueueScreenState extends ConsumerState<QueueScreen> {
             // sakelar tunggal. Kartu ringkas tetap di BAWAH panggung &
             // kapsul dengan kotak ikon tonal (§6.14) yang sama; judul
             // "Acak" + subjudul keadaan jujur (mati: urutan asli;
-            // menyala: progres siklus tanpa-ulang); saklar utama di
+            // aktif: progres siklus, Cerdas diberi label + lencana); saklar di
             // kanan; ketuk badan kartu membuka lembar panel kaca
             // (penjelasan Jujur, lapisan Cerdas, urutan terlihat,
             // Acak Ulang). Baris manual TIDAK pernah disentuh panel.
@@ -763,7 +764,18 @@ class _QueueScreenState extends ConsumerState<QueueScreen> {
                       behavior: HitTestBehavior.opaque,
                       onTap: () => openShufflePanel(context, ref),
                       child: Row(children: [
-                        rowLeadIcon(ClaiIcons.shuffle),
+                        Stack(
+                          clipBehavior: Clip.none,
+                          children: [
+                            rowLeadIcon(ClaiIcons.shuffle),
+                            if (engine.shuffle == qe.ShuffleMode.smart)
+                              const Positioned(
+                                right: 3,
+                                top: 7,
+                                child: ShuffleSmartBadge(),
+                              ),
+                          ],
+                        ),
                         const SizedBox(width: 12),
                         Expanded(
                           child: Column(
@@ -778,9 +790,13 @@ class _QueueScreenState extends ConsumerState<QueueScreen> {
                               Text(
                                 engine.shuffle == qe.ShuffleMode.off
                                     ? context.l10n.shuffleCardOffSub
-                                    : context.l10n.shuffleCycleProgress(
-                                        engine.cyclePlayedCount,
-                                        engine.cycleTotalCount),
+                                    : engine.shuffle == qe.ShuffleMode.smart
+                                        ? context.l10n.shuffleCardSmartProgress(
+                                            engine.cyclePlayedCount,
+                                            engine.cycleTotalCount)
+                                        : context.l10n.shuffleCycleProgress(
+                                            engine.cyclePlayedCount,
+                                            engine.cycleTotalCount),
                                 style: const TextStyle(
                                     fontSize: 13,
                                     color: ClaiColors.inkSecondary,

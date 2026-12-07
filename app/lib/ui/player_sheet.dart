@@ -234,7 +234,7 @@ class PlayerSheet extends ConsumerWidget {
             handler.skipToNext();
           },
           onShuffleToggle: () =>
-              handler.setShuffleMode(shuffleTapTarget(engine.shuffle)),
+              dispatchShuffleTap(engine.shuffle, handler),
           onRepeatCycle: () {
             final next = switch (engine.repeat) {
               qe.RepeatMode.off => AudioServiceRepeatMode.all,
@@ -436,11 +436,8 @@ class _LegacyPlayerSheet extends ConsumerWidget {
                     dot: shuffleButtonLook(shuffle) != ShuffleButtonLook.off,
                     smartBadge: shuffleButtonLook(shuffle) == ShuffleButtonLook.smart,
                     semanticLabel: context.l10n.a11yShuffle,
-                    // Tiga keadaan jujur (8051): cerdas memakai lencana
-                    // berlian agar tak tertukar murni; ketuk mematikan
-                    // mode aktif apa pun, dari mati menyalakan murni
-                    // (shuffle_button_state.dart — satu sumber kebenaran).
-                    onTap: () => handler.setShuffleMode(shuffleTapTarget(shuffle))),
+                    // Ketuk mengikuti siklus tiga tingkat dari satu pengiriman.
+                    onTap: () => dispatchShuffleTap(shuffle, handler)),
                   _CtrlButton(icon: ClaiIcons.prev, big: true, semanticLabel: context.l10n.a11yPrevious, onTap: () { ClaiHaptics.armSkipLanding(); handler.skipToPrevious(); }),
                   Semantics(
                     button: true,
@@ -515,10 +512,7 @@ class _CtrlButton extends StatelessWidget {
                   Positioned(
                     right: -3,
                     top: -3,
-                    child: Transform.rotate(
-                      angle: math.pi / 4,
-                      child: Container(width: 7, height: 7, color: ClaiColors.signal),
-                    ),
+                    child: const ShuffleSmartBadge(),
                   ),
               ],
             ),

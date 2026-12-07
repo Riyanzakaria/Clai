@@ -845,6 +845,17 @@
   "shufflePanelWhy": "Every song plays once before anything repeats. The order below is the real play order.",
   "shuffleSmartSub": "Spread artists apart & put the rarely played first",
   "shuffleCycleProgress": "{done} of {total} played in this cycle",
+  "shuffleCardSmartProgress": "Smart Shuffle · {done} of {total} played in this cycle",
+  "@shuffleCardSmartProgress": {
+    "placeholders": {
+      "done": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
   "shuffleReshuffle": "Shuffle again",
   "shuffleOrderTitle": "Play order, up next",
   "shuffleCardOffSub": "Off — songs follow their original order",
