@@ -275,7 +275,7 @@ void main() {
       }
       expect(
         checked,
-        7, // system/user, autoStop x2, potong-run x1, probation x2
+        8, // system/user, autoStop x2, potong-run x1, probation x2, akhir-antrean-potongan x1 (F3)
       );
       expect(src, contains('_playIntentActive = true;'));
       final stopStart = src.indexOf(

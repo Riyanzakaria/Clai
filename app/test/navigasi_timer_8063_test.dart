@@ -227,7 +227,12 @@ void main() {
 
     test('(16) jalur crossfade menutup skip dengan completed: false '
         'secara eksplisit (tidak ada tembakan akhir alami palsu)', () {
-      final xfNext = body(handler, 'Future<void> _xfSkipNext() async {',
+      // Jangkar mengikuti tanda tangan amendemen pintu (F1):
+      // _xfSkipNext membawa parameter stepDeadline opt-in. Invarian
+      // tes tidak berubah: lewati crossfade menutup dengan
+      // completed: false eksplisit, tanpa tembakan akhir-alami palsu.
+      final xfNext = body(handler,
+          'Future<void> _xfSkipNext({Duration? stepDeadline}) async {',
           'Future<void> _xfSkipPrevious() async {');
       expect(
           xfNext.contains('_closeTrackEvent(cur, completed: false);'),

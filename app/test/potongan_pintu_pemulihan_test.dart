@@ -40,8 +40,16 @@ void main() {
         expect(branch, contains('_consecutiveDoorCuts++;'));
         expect(branch, contains('if (_consecutiveDoorCuts >= 8)'));
       }
-      expect(crossfade, contains('await _xfSkipNext();'));
-      expect(gapless, contains('await skipToNext();'));
+      // Kemajuan pemulihan kini milik pemulihan sendiri dan diawasi
+      // tenggat langkah: crossfade lewat lompatan crossfade mode
+      // pemulihan, gapless lewat bangun dari jangkar — bukan lagi
+      // perintah lewati publik (yang merekonsiliasi kegagalan bangun
+      // menjadi niat mati tanpa hitungan).
+      expect(
+        crossfade,
+        contains('await _xfSkipNext(stepDeadline: stepDeadline);'),
+      );
+      expect(gapless, contains('await _gaplessAdvanceForRecovery('));
       expect(handler, contains('_stopAfterDoorCutRun(\'crossfade\')'));
       expect(handler, contains('_stopAfterDoorCutRun(\'gapless\')'));
       expect(
@@ -137,7 +145,7 @@ void main() {
       expect(doorBlock, contains('_probationCutPending = true;'));
       expect(doorBlock, contains('_lastPauseCause = PauseCause.autoStop;'));
       expect(doorBlock, contains('_playIntentActive = false;'));
-      expect(gapless, contains('await skipToNext();'));
+      expect(gapless, contains('await _gaplessAdvanceForRecovery('));
 
       final skip = bodyBetween(
         'Future<void> skipToNext() async {',
