@@ -39,6 +39,17 @@ class SessionCoherenceWatchdog {
   int? _frozenPositionMs;
   bool _frozenFired = false;
 
+  // Amendemen-2 (Faset 2): kunci pemilik akumulasi episode idle dan
+  // beku. Episode berbasis posisi saja tidak bisa membedakan dua
+  // trek berbeda yang sama-sama duduk di posisi yang sama (0):
+  // trek mati kedua mewarisi episode trek pertama yang sudah
+  // terpakai dan tidak pernah teratribusi. Bila umpan membawa
+  // kunci trek yang berbeda dari kunci tersimpan, akumulasi milik
+  // trek lama direset sebelum evaluasi tik ini. Pemanggil lama
+  // tidak meneruskan kunci (null) → semantik warisan utuh.
+  String? _idleKey;
+  String? _frozenKey;
+
   /// Beri makan satu sampel (detak 1 detik dari handler). Kembalikan fault
   /// TEPAT SEKALI per episode; episode berakhir saat syaratnya berhenti
   /// terpenuhi (niat mati / sumber terpasang / proses bergerak / posisi maju).
@@ -62,7 +73,27 @@ class SessionCoherenceWatchdog {
     bool playIntentActive = false,
     bool processingLoadingOrBuffering = false,
     bool loadInFlight = false,
+    // Amendemen-2 (Faset 2): identitas trek terkomit saat ini.
+    // Bila berbeda dari kunci pemilik akumulasi episode idle/beku,
+    // akumulasi itu direset di awal umpan ini — episode adalah
+    // milik trek, bukan milik posisi. Bawaan null = pemanggil
+    // tidak mengunci episode (perilaku warisan byte-identik).
+    String? trackKey,
   }) {
+    if (trackKey != null) {
+      if (_idleKey != null && _idleKey != trackKey) {
+        _idleSince = null;
+        _idlePositionMs = null;
+        _idleFired = false;
+      }
+      if (_frozenKey != null && _frozenKey != trackKey) {
+        _frozenSince = null;
+        _frozenPositionMs = null;
+        _frozenFired = false;
+      }
+      _idleKey = trackKey;
+      _frozenKey = trackKey;
+    }
     if (recoveryInProgress || xfBusy || otherPlayerSounding) {
       _resetEpisodes();
       return CoherenceFault.none;
@@ -95,6 +126,7 @@ class SessionCoherenceWatchdog {
       _idleSince = null;
       _idlePositionMs = null;
       _idleFired = false;
+      _idleKey = null;
     }
     // Cabang beku-jeda: niat putar aktif, sumber ada,
     // pemain TIDAK berbunyi, proses bukan loading/buffering, dan
@@ -120,6 +152,7 @@ class SessionCoherenceWatchdog {
       _frozenSince = null;
       _frozenPositionMs = null;
       _frozenFired = false;
+      _frozenKey = null;
     }
     return CoherenceFault.none;
   }
@@ -130,9 +163,11 @@ class SessionCoherenceWatchdog {
     _idleSince = null;
     _idlePositionMs = null;
     _idleFired = false;
+    _idleKey = null;
     _frozenSince = null;
     _frozenPositionMs = null;
     _frozenFired = false;
+    _frozenKey = null;
   }
 
   void reset() => _resetEpisodes();

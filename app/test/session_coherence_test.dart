@@ -227,4 +227,84 @@ void main() {
       await d.close();
     });
   });
+
+  group('N1 — penguncian episode ke kunci trek (amendemen-2 §2)', () {
+    final base = DateTime(2026, 1, 1);
+
+    // Umpan cabang beku-jeda: niat putar aktif, pemain jeda tanpa
+    // memuat, posisi membeku. [key] null meniru pemanggil warisan.
+    CoherenceFault frozenFeed(SessionCoherenceWatchdog w, int secs,
+            {String? key, int pos = 0}) =>
+        w.feed(
+          intentPlaying: false,
+          hasSource: true,
+          processingIdle: true,
+          positionMs: pos,
+          now: base.add(Duration(seconds: secs)),
+          playIntentActive: true,
+          trackKey: key,
+        );
+
+    test('kunci sama: episode beku tetap menembak sekali pada >15 dtk',
+        () {
+      final w = SessionCoherenceWatchdog();
+      expect(frozenFeed(w, 0, key: 'A'), CoherenceFault.none);
+      expect(frozenFeed(w, 15, key: 'A'), CoherenceFault.none);
+      expect(frozenFeed(w, 16, key: 'A'), CoherenceFault.frozenPaused);
+      expect(frozenFeed(w, 17, key: 'A'), CoherenceFault.none);
+    });
+
+    test('kunci berubah di tengah akumulasi: hitungan mulai dari nol',
+        () {
+      final w = SessionCoherenceWatchdog();
+      expect(frozenFeed(w, 0, key: 'A'), CoherenceFault.none);
+      expect(frozenFeed(w, 10, key: 'A'), CoherenceFault.none);
+      // Trek B berkomit pada detik 11 — akumulasi A (10 dtk) gugur;
+      // B baru menembak sesudah 15 dtk penuh miliknya sendiri.
+      expect(frozenFeed(w, 11, key: 'B'), CoherenceFault.none);
+      expect(frozenFeed(w, 26, key: 'B'), CoherenceFault.none);
+      expect(frozenFeed(w, 27, key: 'B'), CoherenceFault.frozenPaused);
+    });
+
+    test(
+        'kunci berubah sesudah menembak: episode mempersenjatai ulang penuh',
+        () {
+      final w = SessionCoherenceWatchdog();
+      expect(frozenFeed(w, 0, key: 'A'), CoherenceFault.none);
+      expect(frozenFeed(w, 16, key: 'A'), CoherenceFault.frozenPaused);
+      // B berkomit segera sesudah A menembak — pemulihan cepat yang
+      // tak tersampel tik tidak lagi mencuri episode B: B tetap
+      // mendapat 15 dtk penuh dan menembak sekali untuk dirinya.
+      expect(frozenFeed(w, 17, key: 'B'), CoherenceFault.none);
+      expect(frozenFeed(w, 32, key: 'B'), CoherenceFault.none);
+      expect(frozenFeed(w, 33, key: 'B'), CoherenceFault.frozenPaused);
+    });
+
+    test('episode idle ikut terkunci: kunci baru memulai dari nol', () {
+      final w = SessionCoherenceWatchdog();
+      CoherenceFault idleFeed(int secs, String key) => w.feed(
+            intentPlaying: true,
+            hasSource: true,
+            processingIdle: true,
+            positionMs: 5000,
+            now: base.add(Duration(seconds: secs)),
+            trackKey: key,
+          );
+      expect(idleFeed(0, 'A'), CoherenceFault.none);
+      expect(idleFeed(9, 'A'), CoherenceFault.none);
+      expect(idleFeed(10, 'B'), CoherenceFault.none);
+      expect(idleFeed(20, 'B'), CoherenceFault.none);
+      expect(idleFeed(21, 'B'), CoherenceFault.stuckIdle);
+    });
+
+    test('tanpa kunci: semantik warisan utuh (episode terpakai tetap)',
+        () {
+      final w = SessionCoherenceWatchdog();
+      expect(frozenFeed(w, 0), CoherenceFault.none);
+      expect(frozenFeed(w, 16), CoherenceFault.frozenPaused);
+      // Tanpa kunci tidak ada cara membedakan trek baru — episode
+      // tetap terpakai persis perilaku sebelum penguncian.
+      expect(frozenFeed(w, 40), CoherenceFault.none);
+    });
+  });
 }
