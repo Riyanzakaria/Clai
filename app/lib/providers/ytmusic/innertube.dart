@@ -737,7 +737,8 @@ int _expiresSeconds(Map<String, dynamic> sd) {
 /// di dalamnya) berperilaku klasik: GET penuh 200, range terbuka 206, range start>0 206.
 /// Dipakai ResolvingAudioSource sebagai jalan terakhir SEKALI per sumber bila URL adaptif
 /// ditolak — lagu berbunyi mengalahkan kemurnian format di F1.
-StreamInfo? pickMuxedFallbackFormat(Map<String, dynamic> playerRes) {
+StreamInfo? pickMuxedFallbackFormat(Map<String, dynamic> playerRes,
+    {String? userAgent}) {
   final status = asMap(playerRes['playabilityStatus'])?['status'] as String?;
   if (status != null && status != 'OK') return null;
   final sd = asMap(playerRes['streamingData']);
@@ -767,5 +768,6 @@ StreamInfo? pickMuxedFallbackFormat(Map<String, dynamic> playerRes) {
     contentLength: _looseInt(chosen['contentLength']),
     loudnessDb: loud.loudnessDb,
     perceptualLoudnessDb: loud.perceptualLoudnessDb,
+    userAgent: userAgent,
   );
 }

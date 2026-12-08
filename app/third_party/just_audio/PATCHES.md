@@ -51,3 +51,17 @@ errorCode + type (TODO di atas selesai), hapus folder ini +
 `dependency_overrides` dan naikkan versi di `pubspec.yaml` seperti
 biasa; uji regresi yang relevan: `test/error_describe_test.dart` dan
 tes paket 8098.
+
+## Tambalan 2 — Sebarkan galat aliran di `_proxyHandlerForSource`
+
+**Berkas:** `lib/just_audio.dart` (`_proxyHandlerForSource`).
+
+**Masalah:** `stream.listen` di `_proxyHandlerForSource` sebelumnya menelan
+`onError: (e, st) {}` tanpa membatalkan langganan atau meneruskan galat
+ke `completer`/`request.response`, sehingga kegagalan aliran sumber di
+tengah permintaan rentang dapat menggantung atau menutup respons seolah
+selesai normal.
+
+**Perubahan:** `onError` melengkapi `completer` dengan galat (`cancelOnError:
+true`), dan blok `try/catch` meneruskan galat ke `request.response.addError`
+lalu menutup respons dengan aman.

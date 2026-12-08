@@ -3792,16 +3792,34 @@ _ProxyHandler _proxyHandlerForSource(StreamAudioSource source) {
     }
 
     final completer = Completer<void>();
-    final subscription = stream.listen(request.response.add,
-        onError: (e, st) {}, onDone: completer.complete);
+    final subscription = stream.listen(
+      request.response.add,
+      onError: (Object e, StackTrace st) {
+        if (!completer.isCompleted) completer.completeError(e, st);
+      },
+      onDone: () {
+        if (!completer.isCompleted) completer.complete();
+      },
+      cancelOnError: true,
+    );
 
     request.response.done.then((dynamic value) {
       subscription.cancel();
+      if (!completer.isCompleted) completer.complete();
+    }, onError: (Object _, [StackTrace? __]) {
+      subscription.cancel();
+      if (!completer.isCompleted) completer.complete();
     });
 
-    await completer.future;
-
-    await request.response.close();
+    try {
+      await completer.future;
+      await request.response.close();
+    } catch (e, st) {
+      try {
+        request.response.addError(e, st);
+        await request.response.close();
+      } catch (_) {}
+    }
   }
 
   return handler;

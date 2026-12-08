@@ -257,6 +257,13 @@ class AttemptClock {
     pinnedBufferedMs = 0;
   }
 
+  /// Re-pin baseline position/buffer after setAudioSource resets the player.
+  void repin({required int positionMs, required int bufferedPositionMs}) {
+    if (!isActive) return;
+    pinnedPositionMs = positionMs;
+    pinnedBufferedMs = bufferedPositionMs;
+  }
+
   /// Lama keheningan sejak peristiwa terakhir; null bila tak aktif.
   Duration? silence(DateTime now) {
     final at = lastEventAt;

@@ -322,10 +322,14 @@ void main() {
     test('_onPlayerError: galat bukan-sumber tidak memicu pemulihan', () {
       final body = bodyBetween(
           'Future<void> _onPlayerError(', 'Future<void> onTaskRemoved');
-      final idxInterruption = body.indexOf('if (isInterruptionError(e)) return;');
+      final idxInterruption =
+          body.indexOf('if (_stopped || isInterruptionError(e)) return;');
+      final idxCauseInterruption =
+          body.indexOf('if (isInterruptionError(attr?.cause ?? e)) return;');
       final idxXf = body.indexOf('if (_xfMode) {');
       expect(idxInterruption, greaterThanOrEqualTo(0));
-      expect(idxXf, greaterThan(idxInterruption),
+      expect(idxCauseInterruption, greaterThan(idxInterruption));
+      expect(idxXf, greaterThan(idxCauseInterruption),
           reason: 'saringan interupsi mendahului semua cabang pemulihan');
       // Coba-ulang crossfade tetap lewat _xfPlayCurrent (yang kini
       // menaiki tangga di dalamnya; sejak 8116 dengan honorDoor: false

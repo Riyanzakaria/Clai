@@ -59,7 +59,13 @@ class _RecoveryStepTimeout implements Exception {
 /// Hasil satu kemajuan yang dimiliki mesin pemulihan (bukan perintah
 /// pengguna): mendarat, gagal membangun, antrean habis, atau ditunda karena
 /// potongan pintu yang sudah diantrekan ke mesin susulan.
-enum _RecoveryAdvanceOutcome { landed, failed, queueEnded, deferredToDoorCut }
+enum _RecoveryAdvanceOutcome {
+  landed,
+  failed,
+  queueEnded,
+  deferredToDoorCut,
+  aborted,
+}
 
 /// Pembungkus galat bermuatan provenans (trek penghasil, generasi, asal pintu)
 /// agar pemulihan tidak menghukum trek baru atas galat trek yang sudah kalah.
@@ -117,20 +123,18 @@ bool isAttributedLoadSuperseded({
 bool isLadderAbortError(Object e) =>
     e is _Superseded || e is DirectSuperseded || isInterruptionError(e);
 
-/// Penentu apakah anggaran coba-ulang trek boleh dihapus karena pemain sudah
-/// benar-benar berbunyi pada sumber terkomit yang sesuai.
-bool shouldResetRetryBudgetOnSound({
+/// True when the active player is actively playing/loading/buffering the
+/// committed door subject (idle/completed players are not sounding).
+bool isDoorSubjectSounding({
   required bool playing,
-  required bool ready,
-  required int positionMs,
-  required bool matchesCommittedTrack,
-  required bool installBusy,
+  required ProcessingState processingState,
+  required String? committedKey,
+  required String subjectKey,
 }) =>
     playing &&
-    ready &&
-    positionMs > 0 &&
-    matchesCommittedTrack &&
-    !installBusy;
+    processingState != ProcessingState.idle &&
+    processingState != ProcessingState.completed &&
+    committedKey == subjectKey;
 
 /// Penilai tutup buku trek berbasis kunci mulai agar trek yang dipotong pintu
 /// atau tidak pernah mulai berbunyi tidak mewarisi durasi dengar trek lama.
@@ -189,6 +193,38 @@ bool shouldRefuteSilentCapOnSound({
     silentCapKey != null &&
     silentCapKey == attemptKey &&
     silentCapKey == currentKey.toString();
+
+/// Memilih target posisi pemulihan gagal rentang-tengah pasca-komit:
+/// (a) seek pengguna terbaru bila segar;
+/// (b) nilai tertinggi yang tepercaya antara [_lastSoundedPosition] (khusus
+/// kunci episode terkomit) dan posisi hidup pemain HANYA saat pemutar masih
+/// berada pada [ProcessingState.ready] (posisi mentah pada `idle`/`buffering`
+/// diabaikan agar snapshot `1 md` dari `sendError` Android tidak menang);
+/// (c) cadangan [_lastPosition] hanya jika tidak berasal dari event `idle`
+/// pasca-komit, selainnya [Duration.zero].
+@visibleForTesting
+Duration resolveMidStreamRestorePosition({
+  required String attemptKey,
+  required Duration? recentUserSeekPos,
+  required ProcessingState playerState,
+  required Duration livePosition,
+  required String? soundedKey,
+  required Duration soundedPosition,
+  required Duration fallbackLastPosition,
+  required bool fallbackFromPostCommitIdle,
+}) {
+  if (recentUserSeekPos != null) return recentUserSeekPos;
+  final trustedLive =
+      playerState == ProcessingState.ready ? livePosition : Duration.zero;
+  final trustedSounded =
+      soundedKey == attemptKey ? soundedPosition : Duration.zero;
+  final best = trustedLive > trustedSounded ? trustedLive : trustedSounded;
+  if (best > Duration.zero) return best;
+  if (!fallbackFromPostCommitIdle && fallbackLastPosition > Duration.zero) {
+    return fallbackLastPosition;
+  }
+  return Duration.zero;
+}
 
 /// Penyimpan FIFO penanda target skip gapless (berbatas 32 entri, umur < 5 dtk)
 /// agar rentetan skip cepat tidak menimpa penanda lebih awal.
@@ -1046,6 +1082,9 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       return;
     }
     final p = _activePlayer;
+    if (_gaplessBuildsInFlight == 0) {
+      _recordSoundedSampleIfEligible(p, p.position, cur.key.toString());
+    }
     final decision = _repeatDetector.feed(
       key: cur.key.toString(),
       periodIndex: _xfMode ? null : p.currentIndex,
@@ -2619,12 +2658,41 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   /// pintu-pintu jeda & putar di handler ini).
   PauseCause get lastPauseCause => _lastPauseCause;
 
+  @visibleForTesting
+  bool get playIntentActive => _playIntentActive;
+
   /// Ronde 8092 D2 (R7d): kunci trek sumber terakhir yang TERKOMIT
   /// (setAudioSource berhasil) — titik reset terpusat penghitung
   /// gagal beruntun ada di [_resetFailuresOnCommittedKey].
   String? _lastCommittedSourceKey;
+  /// Key whose committed source must prove healthy playback before clearing
+  /// an active consecutive-failure or door-cut streak.
+  String? _pendingStreakResetKey;
+  bool _stopped = false;
   Track? _lastCommittedTrack;
   final Map<AudioPlayer, ({String trackKey, int gen})> _playerOwners = {};
+
+  bool _shouldClearStreakOnCommit(String key) {
+    if (_consecutiveFailures == 0 && _consecutiveDoorCuts == 0) {
+      _pendingStreakResetKey = null;
+      return true;
+    }
+    _pendingStreakResetKey = key;
+    return false;
+  }
+
+  void _confirmHealthyPlaybackForKey(String key) {
+    if (_probationActive && _probationCandidateKey == key) {
+      _probationAttempts = 0;
+      _probationLastAt = null;
+      _probationActive = false;
+      _probationCandidateKey = null;
+    }
+    if (_pendingStreakResetKey != key) return;
+    _pendingStreakResetKey = null;
+    _consecutiveFailures = 0;
+    _consecutiveDoorCuts = 0;
+  }
 
   /// Penetapan pemasangan per pemain — future
   /// penetapan (sukses ATAU galat) dari setAudioSource terakhir
@@ -2639,16 +2707,71 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   /// terbukti di bangku bahwa antrean pemain keluar bukan
   /// mekanismenya di mode itu.
   final Map<AudioPlayer, Future<void>> _installInFlight = {};
+  final Map<AudioPlayer, int> _playerLoadsInFlight = {};
+
+  void _decrementPlayerLoad(AudioPlayer player) {
+    final n = _playerLoadsInFlight[player] ?? 0;
+    if (n <= 1) {
+      _playerLoadsInFlight.remove(player);
+    } else {
+      _playerLoadsInFlight[player] = n - 1;
+    }
+  }
+
+  void _finishPlayerLoad(AudioPlayer player, {required bool failed}) {
+    if (failed) {
+      unawaited(
+        Future<void>.delayed(Duration.zero, () {
+          _decrementPlayerLoad(player);
+        }),
+      );
+    } else {
+      _decrementPlayerLoad(player);
+    }
+  }
+
+  /// Marks a player's load future as pending so asynchronous errorStream
+  /// events emitted by the same load() failure are not double-counted.
+  Future<T> _runPlayerLoad<T>(
+    AudioPlayer player,
+    Future<T> Function() fn,
+  ) async {
+    _playerLoadsInFlight[player] = (_playerLoadsInFlight[player] ?? 0) + 1;
+    var failed = false;
+    try {
+      return await fn();
+    } catch (_) {
+      failed = true;
+      rethrow;
+    } finally {
+      _finishPlayerLoad(player, failed: failed);
+    }
+  }
+
+  void _dispatchPlayerStreamError(AudioPlayer p, Object e) {
+    if (p != _activePlayer) return;
+    if ((_playerLoadsInFlight[p] ?? 0) > 0) return;
+    final owner = _playerOwners[p];
+    _onPlayerError(
+      _AttributedError(
+        e,
+        trackKey: owner?.trackKey,
+        gen: owner?.gen,
+      ),
+    );
+  }
 
   /// Ronde 8092 D2 (R8b): perintah putar eksplisit = episode baru —
   /// niat putar dicatat (sebab-jeda dibersihkan) dan penghitung
   /// gagal beruntun episode lama TIDAK diwariskan.
   void _notePlayIntent() {
+    _stopped = false;
     _lastPauseCause = PauseCause.none;
     _playIntentActive = true;
     _lastIntentStampAt = DateTime.now();
     _consecutiveFailures = 0;
     _consecutiveDoorCuts = 0;
+    _pendingStreakResetKey = null;
     _autoStopAt = null;
     _probationAttempts = 0;
     _probationLastAt = null;
@@ -2658,6 +2781,17 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     _doorCutCurrentKey = null;
     _doorCutKeysThisEpisode.clear();
     _doorCutTerminalTrack = null;
+    _urlAttempts.clear();
+    _ladderAdvances.clear();
+    _anchorBuildFailedKeys.clear();
+    _soundedCommittedKey = null;
+    _lastSoundedPosition = Duration.zero;
+    _lastSoundedAt = null;
+    _lastPositionFromPostCommitIdle = false;
+    _clearUserSeekTrack();
+    _midStreamRebuildAttemptedKeys.clear();
+    _recoveringMidStreamKey = null;
+    _lastSeekResetKey = null;
   }
 
   /// Ronde 8092 D2 (R7d): reset terpusat penghitung gagal beruntun
@@ -2677,8 +2811,10 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       _doorCutTerminalTrack = null;
     }
     if (_lastCommittedSourceKey != key) {
-      _consecutiveFailures = 0;
-      _consecutiveDoorCuts = 0;
+      if (_shouldClearStreakOnCommit(key)) {
+        _consecutiveFailures = 0;
+        _consecutiveDoorCuts = 0;
+      }
     }
     _lastCommittedSourceKey = key;
     if (engine.current?.key.toString() == key) {
@@ -2702,18 +2838,28 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
             'niat putar dan stempel niat dipulihkan',
       );
     }
-    if (_probationActive &&
-        key == _probationCandidateKey &&
-        key == engine.current?.key.toString()) {
-      _probationAttempts = 0;
-      _probationLastAt = null;
-      _probationActive = false;
-      _probationCandidateKey = null;
-    }
     if (_probationCutPending) _probationCutPending = false;
+    _resetSeekTrackingOnCommittedKey(key);
   }
+  static const int _maxSameTrackRecoveries = 3;
   final Map<String, int> _urlAttempts = {};
   final Map<String, int> _ladderAdvances = {};
+
+  void _resetTrackRetryBudget(Track? track) {
+    if (track == null) return;
+    final k = track.key.toString();
+    _urlAttempts.remove(k);
+    _ladderAdvances.remove(k);
+    _anchorBuildFailedKeys.remove(k);
+  }
+
+  Future<void> _clearTrackCachesForRetry(TrackKey key) async {
+    await db.clearStreamCacheFor(key);
+    final p = provider;
+    if (p case final MuxedCacheInvalidator inv) {
+      inv.clearMuxedCacheFor(key);
+    }
+  }
 
   /// Ronde 8092 D1 (R1): penjaga reentri pemulihan L-10 — selagi satu
   /// pemulihan berjalan, panggilan konkuren TIDAK berjalan bersamaan;
@@ -2731,10 +2877,20 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   /// terhitung dua kali.
   String? _recoveryPendingKey;
   int? _recoveryPendingGen;
+  Object? _recoveryPendingError;
   bool _recoveryPendingDoorCut = false;
   bool _recoveryPendingUserCommand = false;
   bool _recoveryPendingLadderExhausted = false;
   String? _recoverySuccessKey;
+
+  void _clearPendingRecoveryFields() {
+    _recoveryPendingKey = null;
+    _recoveryPendingGen = null;
+    _recoveryPendingError = null;
+    _recoveryPendingDoorCut = false;
+    _recoveryPendingUserCommand = false;
+    _recoveryPendingLadderExhausted = false;
+  }
 
   /// Ronde 8092 D1 (R2): kunci trek yang bangun-ulang berjangkarnya
   /// sudah gugur total di tangga (anak ketat indeks 0 gugur) pada
@@ -2848,7 +3004,10 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
 
   /// Pembungkus tunggal situs panggil [directRejectedHook]: catat
   /// cap jaringan bila trek masih berjalan, lalu teruskan ke resolver.
+  /// Penolakan dari konteks rentang-tengah/seek pasca-komit tidak menyetel
+  /// cap jaringan maupun pengecualian 5 menit agar trek tidak meracuni diri.
   void _noteDirectRejected(Track track) {
+    if (_isPostCommitMidStreamContext(track.key.toString())) return;
     if (track.key == engine.current?.key) _noteNetworkCap();
     directRejectedHook?.call(track);
   }
@@ -2943,8 +3102,12 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     final capAfterIntent =
         capAt != null && intentAt != null && capAt.isAfter(intentAt);
     final isCurrent = subject.key == engine.current?.key;
-    final sounding = _activePlayer.playing &&
-        _lastCommittedSourceKey == subject.key.toString();
+    final sounding = isDoorSubjectSounding(
+      playing: _activePlayer.playing,
+      processingState: _activePlayer.processingState,
+      committedKey: _lastCommittedSourceKey,
+      subjectKey: subject.key.toString(),
+    );
     final cut = honorDoor &&
         _playIntentActive &&
         doorSuspect &&
@@ -3002,7 +3165,11 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   /// dinaikkan sekali agar sisa langkah yang terbengkalai gugur oleh
   /// pemeriksaan generasi yang sudah ada, lalu kegagalannya masuk
   /// lewat pintu pemulihan yang sama seperti galat pemutar.
-  Future<void> _routeRecoveryStepTimeout(String attemptedKey) async {
+  Future<void> _routeRecoveryStepTimeout(
+    String attemptedKey, {
+    int? expectedGen,
+  }) async {
+    if (_stopped || (expectedGen != null && expectedGen != _playGen)) return;
     _playGen++;
     await _recoverFromPlayerError(
       _AttributedError(
@@ -3020,10 +3187,28 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   Future<void> _routeRecoveryAdvanceFailure(
     Object error, {
     required String attemptedKey,
+    int? expectedGen,
   }) async {
+    if (_stopped || (expectedGen != null && expectedGen != _playGen)) return;
     _playGen++;
     await _recoverFromPlayerError(
       _AttributedError(error, trackKey: attemptedKey, gen: _playGen),
+    );
+  }
+
+  /// Bump generation when recovery itself timed out on a retry so the orphaned
+  /// load cannot land later; returns null if already stopped or superseded.
+  int? _supersedeTimedOutRecoveryAttempt(int expectedGen) {
+    if (_stopped || expectedGen != _playGen) return null;
+    return ++_playGen;
+  }
+
+  void _resumeRecoveryPlayback() {
+    unawaited(
+      _player.play().catchError((Object e, StackTrace st) {
+        if (isInterruptionError(e)) return;
+        Observability.instance.log('putar-gagal', describeError(e, st));
+      }),
     );
   }
 
@@ -3061,7 +3246,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   }
 
   bool _isStaleBuildGen(int? gen, int entryToken) =>
-      (gen != null && gen != _playGen) || entryToken != _playGen;
+      _stopped || (gen != null && gen != _playGen) || entryToken != _playGen;
 
   bool _isStaleBuild(int? gen, int entryToken, Track? head) =>
       _isStaleBuildGen(gen, entryToken) ||
@@ -3076,6 +3261,17 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       errorGen: attr.gen,
       currentGen: _playGen,
     );
+  }
+
+  /// True when the committed current track dropped back to idle while play
+  /// intent is active and no player load is in flight.
+  bool _committedTrackDiedSilently(String key) {
+    if (!_playIntentActive) return false;
+    if (engine.current?.key.toString() != key) return false;
+    final p = _activePlayer;
+    if ((_playerLoadsInFlight[p] ?? 0) > 0) return false;
+    return p.audioSource != null &&
+        p.processingState == ProcessingState.idle;
   }
 
   void _emitPrepareFailureNotice(Object e, String what) {
@@ -3638,6 +3834,11 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
           // trek tunggal yang berakhir sebelum sambungan mendarat berhenti total
           // dan hanya Next manual atau siklus sakelar yang menghidupkannya lagi.
           if (event.processingState == ProcessingState.completed) {
+            final completedKey = engine.current?.key.toString();
+            if (completedKey != null) {
+              _confirmHealthyPlaybackForKey(completedKey);
+              _midStreamRebuildAttemptedKeys.remove(completedKey);
+            }
             _completedAt = DateTime.now();
             if (_xfMode) {
               unawaited(_xfAdvanceAfterEnd());
@@ -3646,18 +3847,13 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
             }
           }
         },
-        onError: (Object e) {
-          if (p != _activePlayer) return;
-          final owner = _playerOwners[p];
-          _onPlayerError(
-            _AttributedError(
-              e,
-              trackKey: owner?.trackKey,
-              gen: owner?.gen,
-            ),
-          );
-        },
+        onError: (Object e) => _dispatchPlayerStreamError(p, e),
       );
+
+      // Post-load ExoPlayer errors surface on both errorStream and
+      // playbackEventStream.onError; funnel both through
+      // _dispatchPlayerStreamError which drops load-phase noise.
+      p.errorStream.listen((e) => _dispatchPlayerStreamError(p, e));
 
       p.positionStream.listen((pos) {
         if (p != _activePlayer) return;
@@ -3671,12 +3867,47 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
           );
         }
         if (p.audioSource != null) _sourceBuiltThisProcess = true;
-        if (_pendingRestoreSeek == null || p.audioSource != null) {
-          _lastPosition = pos;
-        }
         final curTrack = engine.current;
-        if (curTrack != null) {
-          _maybeResetRetryBudgetOnSound(p, curTrack, pos.inMilliseconds);
+        final curKey = curTrack?.key.toString();
+        if ((_pendingStreakResetKey != null || _probationActive) &&
+            p.playing &&
+            p.processingState == ProcessingState.ready &&
+            p.audioSource != null &&
+            pos >= const Duration(seconds: 5)) {
+          if (curKey != null &&
+              (curKey == _pendingStreakResetKey ||
+                  curKey == _probationCandidateKey)) {
+            _confirmHealthyPlaybackForKey(curKey);
+          }
+        }
+        if (_attemptClock.isActive &&
+            p.playing &&
+            p.processingState == ProcessingState.ready &&
+            p.audioSource != null &&
+            (_playerLoadsInFlight[p] ?? 0) == 0 &&
+            _gaplessBuildsInFlight == 0 &&
+            !(_xfMode && _xfInstallBusy) &&
+            curTrack != null &&
+            curKey == _attemptClock.key &&
+            curKey == _lastCommittedSourceKey &&
+            pos.inMilliseconds != _attemptClock.pinnedPositionMs) {
+          _refuteSilentCapOnSound(curTrack, DateTime.now());
+          _attemptClock.stop();
+        }
+        // Do not let stale position ticks overwrite a pending build's reset position.
+        if ((_pendingRestoreSeek == null || p.audioSource != null) &&
+            _gaplessBuildsInFlight == 0 &&
+            curKey != null &&
+            curKey == _lastCommittedSourceKey) {
+          final isIdlePostCommit = p.processingState == ProcessingState.idle;
+          final suppressedIdleDrop = isIdlePostCommit &&
+              _soundedCommittedKey == curKey &&
+              _lastSoundedPosition > pos;
+          if (!suppressedIdleDrop) {
+            _lastPosition = pos;
+            _lastPositionFromPostCommitIdle = isIdlePostCommit;
+          }
+          _recordSoundedSampleIfEligible(p, pos, curKey);
         }
         _positionMerged.add(pos);
         _maybePullDuration(pos);
@@ -3863,10 +4094,15 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
           _refuteSilentCapOnSound(attemptCur, attemptNow);
           _attemptClock.stop();
           soundedStop = true;
+        } else if (p.processingState == ProcessingState.idle &&
+            p.audioSource != null &&
+            attemptCur.key.toString() == _lastCommittedSourceKey &&
+            (_playerLoadsInFlight[p] ?? 0) == 0 &&
+            _gaplessBuildsInFlight == 0 &&
+            !(_xfMode && _xfInstallBusy)) {
+          // Committed post-load idle belongs to coherence stuckIdle, not loading attempts.
+          _attemptClock.stop();
         }
-      }
-      if (attemptCur != null) {
-        _maybeResetRetryBudgetOnSound(p, attemptCur, posMs);
       }
       if (!soundedStop &&
           !_recovering &&
@@ -4179,29 +4415,6 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     if (d != null) _attributeDuration(d);
   }
 
-  void _maybeResetRetryBudgetOnSound(AudioPlayer p, Track cur, int posMs) {
-    final k = cur.key.toString();
-    if (!_urlAttempts.containsKey(k)) return;
-    final idx = p.currentIndex;
-    final soundingKey =
-        (!_xfMode && idx != null && idx >= 0 && idx < _sourceTracks.length)
-        ? _sourceTracks[idx].key
-        : null;
-    final matchesCommitted =
-        !_xfMode ? soundingKey == cur.key : _lastCommittedSourceKey == k;
-    if (shouldResetRetryBudgetOnSound(
-      playing: p.playing,
-      ready: p.processingState == ProcessingState.ready,
-      positionMs: posMs,
-      matchesCommittedTrack: matchesCommitted,
-      installBusy: _xfMode && _xfInstallBusy,
-    )) {
-      _urlAttempts.remove(k);
-      _ladderAdvances.remove(k);
-      _anchorBuildFailedKeys.remove(k);
-    }
-  }
-
   void _attributeDuration(Duration d) {
     if (d <= Duration.zero) return;
     final Track target;
@@ -4325,6 +4538,9 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
 
   /// Anak tangga yang sedang menjadi pemenang lengket (untuk laporan Diagnostik D).
   int get debugLoadRung => _ladder.stickyRung;
+
+  @visibleForTesting
+  bool get crossfadeRampingForTest => _xfRamping;
 
   /// Pembangunan sumber yang JUJUR (matriks missing-states Phase 2): kegagalan tidak lagi
   /// ditelan diam-diam oleh rantai serial — dicatat & diberitahukan ke UI lewat [notices].
@@ -4558,12 +4774,22 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
             trackKey: window.first.key.toString(),
             gen: gen ?? entryToken,
           );
-          await _player.setAudioSource(
-            _source!,
-            initialIndex: 0,
-            initialPosition: _pendingRestoreSeek ?? _lastPosition,
-            preload: true,
-          ).trackedInstall(_installInFlight, _player);
+          _playerLoadsInFlight[_player] =
+              (_playerLoadsInFlight[_player] ?? 0) + 1;
+          var loadFailed = false;
+          try {
+            await _player.setAudioSource(
+              _source!,
+              initialIndex: 0,
+              initialPosition: _pendingRestoreSeek ?? _lastPosition,
+              preload: true,
+            ).trackedInstall(_installInFlight, _player);
+          } catch (_) {
+            loadFailed = true;
+            rethrow;
+          } finally {
+            _finishPlayerLoad(_player, failed: loadFailed);
+          }
           if (_isStaleBuild(gen, entryToken, window.first)) {
             Observability.instance.log(
               'muat-dibatalkan-generasi',
@@ -4578,6 +4804,13 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
           // jumpTo/eskalasi/bangun firstOnly yang dulu tak pernah
           // me-reset karena peristiwa indeks tak berganti kunci).
           _resetFailuresOnCommittedKey(window.first.key.toString());
+          if (_attemptClock.isActive &&
+              _attemptClock.key == window.first.key.toString()) {
+            _attemptClock.repin(
+              positionMs: (_pendingRestoreSeek ?? _lastPosition).inMilliseconds,
+              bufferedPositionMs: _player.bufferedPosition.inMilliseconds,
+            );
+          }
           // _pendingRestoreSeek SENGAJA tidak dibersihkan di sini: konsumen
           // (play() sesi pulih) menindaklanjuti dengan seek eksplisit lalu
           // membersihkannya — initialPosition terbukti bisa terbuang senyap
@@ -4790,10 +5023,13 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         _lastPosition = Duration.zero;
         _consecutiveFailures = 0;
         _consecutiveDoorCuts = 0;
+        _pendingStreakResetKey = null;
         _lastCommittedSourceKey = t.key.toString();
         _lastCommittedTrack = t;
+        if (prev != null && prev.key != t.key) _resetTrackRetryBudget(prev);
         _urlAttempts.remove(t.key.toString());
         _ladderAdvances.remove(t.key.toString());
+        _anchorBuildFailedKeys.remove(t.key.toString());
         _playerOwners[_player] = (trackKey: t.key.toString(), gen: _playGen);
         _emitQueue();
         // Ronde 8103 (C2): trek hasil pulih ini yang berbunyi —
@@ -4853,8 +5089,10 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       if (!_recovering && !_recoveryPending) {
         _consecutiveFailures = 0;
         _consecutiveDoorCuts = 0;
+        _pendingStreakResetKey = null;
         _lastCommittedSourceKey = t.key.toString();
         _lastCommittedTrack = t;
+        if (prev != null && prev.key != t.key) _resetTrackRetryBudget(prev);
         _urlAttempts.remove(t.key.toString());
         _ladderAdvances.remove(t.key.toString());
       }
@@ -4962,10 +5200,14 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     }
     // Kait F2 (Lanjut Besok): hanya akhir ALAMI yang membangunkan timer
     // mode akhir-lagu — skip manual menutup trek dengan completed=false.
-    if (completed && fireNaturalEnd) {
-      try {
-        onNaturalTrackEnd?.call();
-      } catch (_) {}
+    if (completed) {
+      _confirmHealthyPlaybackForKey(t.key.toString());
+      _resetTrackRetryBudget(t);
+      if (fireNaturalEnd) {
+        try {
+          onNaturalTrackEnd?.call();
+        } catch (_) {}
+      }
     }
   }
 
@@ -4976,6 +5218,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   /// dilaporkan "tidak ada di mana pun". Kegagalan juga dicoba ulang otomatis
   /// sekali sesudah 25 dtk selama antrean masih membutuhkannya.
   Future<void> _maybeRefill({bool force = false}) async {
+    if (_stopped) return;
     if (_lastPauseCause == PauseCause.autoStop && !force) return;
     if (_refilling) {
       // v4.4.2: permintaan yang datang saat isi ulang lain berjalan TIDAK
@@ -5086,11 +5329,12 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
             engine.effectiveQueue.isNotEmpty) {
           await _advanceIntoContinuation();
         }
-      } else {
+      } else if (!_stopped) {
         engine.autoplayRefillFailed = true;
         _scheduleRefillRetry();
       }
     } catch (e) {
+      if (_stopped) return;
       Observability.instance.log('autoplay-refill-gagal', e.toString());
       if (sid == engine.sessionId) {
         engine.autoplayRefillFailed = true;
@@ -5100,7 +5344,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       _refilling = false;
       engine.autoplayPreparing = false;
       _emitQueue();
-      if (_refillPending) {
+      if (!_stopped && _refillPending) {
         _refillPending = false;
         if (engine.needsAutoplayRefill || engine.starvedAtEnd) {
           unawaited(_maybeRefill());
@@ -5110,7 +5354,8 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   }
 
   Future<void> _driveAutoStopProbation() async {
-    if (_lastPauseCause != PauseCause.autoStop ||
+    if (_stopped ||
+        _lastPauseCause != PauseCause.autoStop ||
         _probationActive ||
         _probationAttempts >= 3) {
       return;
@@ -5131,7 +5376,9 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     Track? fallback;
     if (engine.effectiveQueue.isEmpty) {
       await _maybeRefill(force: true);
-      if (_lastPauseCause != PauseCause.autoStop || _probationAttempts >= 3) {
+      if (_stopped ||
+          _lastPauseCause != PauseCause.autoStop ||
+          _probationAttempts >= 3) {
         return;
       }
       if (engine.effectiveQueue.isEmpty) {
@@ -5218,8 +5465,11 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
 
   void _scheduleRefillRetry() {
     _refillRetryTimer?.cancel();
+    if (_stopped) return;
     _refillRetryTimer = Timer(const Duration(seconds: 25), () async {
+      if (_stopped) return;
       if (engine.needsAutoplayRefill) await _maybeRefill();
+      if (_stopped) return;
       // Isi ulang yang mendarat TERLAMBAT — sesudah trek terakhir terlanjur
       // selesai — tetap wajib menggerakkan pemutar dari keadaan completed
       // (cacat v4.4.2-2: menambah sumber ke pemutar completed tidak pernah
@@ -5578,6 +5828,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       engine.effectiveQueue.isEmpty ? null : engine.effectiveQueue.first;
 
   void _ensureXfMonitor() {
+    if (_stopped) return;
     _xfMonitorTimer ??= Timer.periodic(
       const Duration(milliseconds: 200),
       (_) => _xfTick(),
@@ -5640,6 +5891,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     Duration initialPosition = Duration.zero,
     int? gen,
     bool honorDoor = true,
+    bool autoplay = true,
   }) async {
     // Ronde Bedah Sesi + Change 4: pemain + generasi DISEMATKAN
     // di pintu masuk sebelum gerbang pintu maupun await pertama.
@@ -5647,6 +5899,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     final player = _activePlayer;
     final pinnedGen = _playGen;
     bool superseded() =>
+        _stopped ||
         (gen != null && gen != _playGen) ||
         pinnedGen != _playGen ||
         player != _activePlayer;
@@ -5726,7 +5979,10 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
           // penyelesaiannya justru mengimpor perubahan keadaan
           // yang tidak ada di garis waktu perangkat. Hanya
           // situs gapless (_buildSource) yang terbungkus.
-          await player.setAudioSource(child, initialPosition: initialPosition);
+          await _runPlayerLoad(
+            player,
+            () => player.setAudioSource(child, initialPosition: initialPosition),
+          );
           _sourceBuiltThisProcess = true;
         },
         isAbortError: isLadderAbortError,
@@ -5769,18 +6025,26 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     }
     if (superseded()) return;
     _resetFailuresOnCommittedKey(t.key.toString());
+    if (_attemptClock.isActive && _attemptClock.key == t.key.toString()) {
+      _attemptClock.repin(
+        positionMs: initialPosition.inMilliseconds,
+        bufferedPositionMs: player.bufferedPosition.inMilliseconds,
+      );
+    }
     await player.setLoopMode(
       engine.repeat == RepeatMode.one ? LoopMode.one : LoopMode.off,
     );
     await _applyVolume();
     if (superseded()) return; // ketukan lebih baru tiba saat memasang
-    if (!suppressProbationCutPlayback) {
+    if (!suppressProbationCutPlayback && autoplay) {
       unawaited(
         _activePlayer.play().catchError((Object e, StackTrace st) {
           if (isInterruptionError(e)) return;
           Observability.instance.log('putar-gagal', describeError(e, st));
         }),
       );
+    } else if (!autoplay && _activePlayer.playing) {
+      await _activePlayer.pause();
     }
     // Ronde 8103 (C2): trek ini yang berbunyi di jalur crossfade —
     // nilai ulang suara Visualizer-normalisasi untuk provider-nya.
@@ -5929,7 +6193,10 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
             trackKey: next.key.toString(),
             gen: entryToken,
           );
-          await _idlePlayer.setAudioSource(child);
+          await _runPlayerLoad(
+            _idlePlayer,
+            () => _idlePlayer.setAudioSource(child),
+          );
           wonRung = rung;
         },
         isAbortError: isLadderAbortError,
@@ -6143,9 +6410,14 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     _lastPosition = Duration.zero;
     _consecutiveFailures = 0;
     _consecutiveDoorCuts = 0;
+    _pendingStreakResetKey = null;
     _lastCommittedSourceKey = next.key.toString();
     _lastCommittedTrack = next;
+    _resetSeekTrackingOnCommittedKey(next.key.toString());
+    if (prev != null && prev.key != next.key) _resetTrackRetryBudget(prev);
     _urlAttempts.remove(next.key.toString());
+    _ladderAdvances.remove(next.key.toString());
+    _anchorBuildFailedKeys.remove(next.key.toString());
     _emitQueue();
     // Ronde 8103 (C2): trek masuk kini yang berbunyi — suara
     // Visualizer-normalisasi dinilai ulang untuk provider-nya
@@ -6211,9 +6483,13 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     _lastPosition = Duration.zero;
     _consecutiveFailures = 0;
     _consecutiveDoorCuts = 0;
+    _pendingStreakResetKey = null;
     _lastCommittedSourceKey = next.key.toString();
     _lastCommittedTrack = next;
+    _resetSeekTrackingOnCommittedKey(next.key.toString());
     _urlAttempts.remove(next.key.toString());
+    _ladderAdvances.remove(next.key.toString());
+    _anchorBuildFailedKeys.remove(next.key.toString());
     Observability.instance.log(
       'crossfade-tukar-preload',
       '"${next.title}": preload terpasang dipakai sebagai potong biasa'
@@ -6365,6 +6641,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   }
 
   Future<void> _xfSkipNextCore({int? gen, Duration? stepDeadline}) async {
+    if (_stopped) return;
     final entryGen = gen ?? _playGen;
     final cur = engine.current;
     if (cur != null &&
@@ -6400,7 +6677,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       // pengguna, bukan pemulihan.
       if (engine.effectiveQueue.isEmpty && engine.autoplayActive) {
         await _maybeRefill();
-        if (entryGen != _playGen) return;
+        if (_stopped || entryGen != _playGen) return;
       }
       while (next == null) {
         if (engine.effectiveQueue.isEmpty) break;
@@ -6423,7 +6700,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       if (next != null) _tailMutVersion++;
     } else if (engine.autoplayActive) {
       await _maybeRefill();
-      if (entryGen != _playGen) return;
+      if (_stopped || entryGen != _playGen) return;
       next = engine.takeNextForCrossfade(manualSkip: true);
       if (next != null) _tailMutVersion++;
     } else {
@@ -6432,7 +6709,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     }
     if (next == null) {
       await _xfResetPlayers();
-      if (entryGen != _playGen) return;
+      if (_stopped || entryGen != _playGen) return;
       // Dalam kemajuan PEMULIHAN di episode yang memuat
       // potongan pintu, pemberitahuan akhir antrean dimiliki
       // keadaan akhir antrean yang akan berjalan lewat penjaga
@@ -6441,12 +6718,19 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       // Episode asli murni (tanpa potongan) tetap berbicara di
       // sini, dan jalur lewati pengguna tidak berubah.
       if (!(stepDeadline != null && _doorCutKeysThisEpisode.isNotEmpty)) {
-        notices.add(l10n.noticeQueueEnded);
+        if (stepDeadline != null) {
+          await _endRecoveryQueue();
+        } else {
+          notices.add(l10n.noticeQueueEnded);
+        }
       }
       return;
     }
-    if (cur != null && cur.key != next.key)
+    if (cur != null && cur.key != next.key) {
       _closeTrackEvent(cur, completed: false);
+      _resetTrackRetryBudget(cur);
+    }
+    if (cur == null || cur.key != next.key) _resetTrackRetryBudget(next);
     _pendingRestoreSeek = null;
     _lastPosition = Duration.zero;
     mediaItem.add(_toMediaItem(next));
@@ -6505,12 +6789,16 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       return;
     }
     final gen = ++_playGen;
+    _probationActive = false;
+    _probationCandidateKey = null;
     _xfCancelPreload();
     final prev = engine.current;
     engine.restorePlayed(engine.played.length - 1);
     _tailMutVersion++;
     final target = engine.current;
     if (target == null) return;
+    if (prev != null && prev.key != target.key) _resetTrackRetryBudget(prev);
+    if (prev == null || prev.key != target.key) _resetTrackRetryBudget(target);
     if (prev != null && prev.key != target.key)
       _closeTrackEvent(prev, completed: false);
     _pendingRestoreSeek = null;
@@ -7811,6 +8099,15 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     _lastPauseCause = PauseCause.user;
     _playIntentActive = false;
     ++_playGen;
+    // Sumber yang sudah terkomit di pemutar aktif tetap milik pemiliknya
+    // melewati kenaikan generasi jeda agar seek/galat pasca-jeda tak gugur.
+    final curKey = engine.current?.key.toString();
+    final activeOwner = _playerOwners[_activePlayer];
+    if (curKey != null &&
+        curKey == _lastCommittedSourceKey &&
+        activeOwner?.trackKey == curKey) {
+      _playerOwners[_activePlayer] = (trackKey: curKey, gen: _playGen);
+    }
     Observability.instance.log(
       'jeda-manual',
       '"${engine.current?.title}" playingSebelum=${_activePlayer.playing}',
@@ -7883,12 +8180,42 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
 
   @override
   Future<void> stop() async {
+    _stopped = true;
+    _playIntentActive = false;
+    ++_playGen;
+    _recoveryPending = false;
+    _clearPendingRecoveryFields();
+    _probationActive = false;
+    _probationCandidateKey = null;
+    _probationCutPending = false;
+    _doorCutCurrentKey = null;
+    _doorCutKeysThisEpisode.clear();
+    _doorCutTerminalTrack = null;
+    _coherence.reset();
+    _loadingWatchdog.reset();
+    _attemptClock.stop();
     _saveTimer?.cancel();
+    _saveTimer = null;
+    _refillRetryTimer?.cancel();
+    _refillRetryTimer = null;
+    _sleepFadeTimer?.cancel();
+    _sleepFadeTimer = null;
+    _silenceTimer?.cancel();
+    _silenceTimer = null;
+    _patternTimer?.cancel();
+    _patternTimer = null;
+    _visWatchdogTimer?.cancel();
+    _visWatchdogTimer = null;
     _watchdogTimer?.cancel();
+    _watchdogTimer = null;
     _stallTimer?.cancel();
+    _stallTimer = null;
     _repeatTimer?.cancel();
+    _repeatTimer = null;
     _advanceVerifyTimer?.cancel();
+    _advanceVerifyTimer = null;
     _duckRampTimer?.cancel();
+    _duckRampTimer = null;
     _stopXfMonitor();
     await _player.stop();
     await _playerB.stop();
@@ -7908,6 +8235,27 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     // Ronde C4: seek pengguna menang — pelacak pemantau potong hanya
     // diselaraskan ke posisi tujuan, tidak pernah menembak karenanya.
     _silenceEngine.syncPosition(position.inMilliseconds);
+    // Batalkan ramp crossfade yang berjalan agar seek pengguna pada trek
+    // aktif tidak lenyap ditelan tukar pemain di ujung ramp.
+    if (_xfMode && _xfRamping) {
+      _xfCancelPreload();
+    }
+    final curKey = engine.current?.key.toString();
+    if (curKey != null) {
+      _recentUserSeekKey = curKey;
+      _recentUserSeekPos = position;
+      _recentUserSeekAt = DateTime.now();
+      if (_recoveringMidStreamKey == curKey) {
+        _pendingRestoreSeek = position;
+        _lastPosition = position;
+      }
+      if (_canRecordSoundedAnchor(_activePlayer, curKey,
+          requirePlaying: false)) {
+        _soundedCommittedKey = curKey;
+        _lastSoundedPosition = position > Duration.zero ? position : Duration.zero;
+        _lastSoundedAt = DateTime.now();
+      }
+    }
     return _activePlayer.seek(position);
   }
 
@@ -7985,6 +8333,8 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     try {
       onManualTrackSkip?.call();
     } catch (_) {}
+    _probationActive = false;
+    _probationCandidateKey = null;
     // ADR-002: perintah manual = batas lagu. Bila alih ke gapless, _player
     // menganggur (crossfade memakai pemain aktif lain) — catat status putar
     // agar sesudah lompat, putaran dipulihkan (tanpa ini Next berakhir sunyi).
@@ -8139,7 +8489,9 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     }
     if (cur != null && cur.key != next.key) {
       _closeTrackEvent(cur, completed: false);
+      _resetTrackRetryBudget(cur);
     }
+    if (cur == null || cur.key != next.key) _resetTrackRetryBudget(next);
     _pendingRestoreSeek = null;
     _lastPosition = Duration.zero;
     mediaItem.add(_toMediaItem(next));
@@ -8221,8 +8573,12 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         hasSessionHistory: engine.played.isNotEmpty,
       )) {
         case GaplessPreviousStep.windowPrevious:
+          _probationActive = false;
+          _probationCandidateKey = null;
           await _player.seekToPrevious();
         case GaplessPreviousStep.historyPrevious:
+          _probationActive = false;
+          _probationCandidateKey = null;
           await _previousViaHistoryCore(autoplay: resumeAfterSkip == true);
           return;
         case GaplessPreviousStep.restartCurrent:
@@ -8376,9 +8732,14 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   Future<_RecoveryAdvanceOutcome> _gaplessAdvanceForRecovery({
     Duration? stepDeadline,
   }) async {
+    if (_stopped) return _RecoveryAdvanceOutcome.aborted;
+    final entryGen = _playGen;
     _glAnchor.clear();
     if (engine.effectiveQueue.isEmpty && engine.autoplayActive) {
       await _maybeRefill();
+      if (_stopped || entryGen != _playGen) {
+        return _RecoveryAdvanceOutcome.aborted;
+      }
     }
     // Sebelum engine bergerak, tunggu
     // penetapan pemasangan yang sedang terbang pada pemain ini.
@@ -8395,6 +8756,9 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         wedgedKey: wedgedKey,
         deadline: stepDeadline,
       );
+      if (_stopped || entryGen != _playGen) {
+        return _RecoveryAdvanceOutcome.aborted;
+      }
     }
     final prev = engine.current;
     // Kemajuan tidak pernah
@@ -8405,24 +8769,11 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     // terpotong dikonsumsi lalu dilompati; setiap kandidat diambil
     // tepat satu kali dan versi ekor naik per pengambilan, jadi
     // putaran ini selalu berakhir.
-    Track next;
+    Track? next;
     while (true) {
-      if (engine.effectiveQueue.isEmpty) {
-        // Sama seperti jalur crossfade — di episode yang
-        // memuat potongan pintu, pemberitahuan akhir antrean
-        // dimiliki keadaan akhir antrean, bukan kemajuan ini.
-        if (_doorCutKeysThisEpisode.isEmpty) {
-          notices.add(l10n.noticeQueueEnded);
-        }
-        return _RecoveryAdvanceOutcome.queueEnded;
-      }
+      if (engine.effectiveQueue.isEmpty) break;
       final candidate = engine.takeNextForCrossfade(manualSkip: true);
-      if (candidate == null) {
-        if (_doorCutKeysThisEpisode.isEmpty) {
-          notices.add(l10n.noticeQueueEnded);
-        }
-        return _RecoveryAdvanceOutcome.queueEnded;
-      }
+      if (candidate == null) break;
       _tailMutVersion++;
       if (_doorCutKeysThisEpisode.contains(candidate.key.toString())) {
         Observability.instance.log(
@@ -8436,9 +8787,20 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       next = candidate;
       break;
     }
+    if (next == null) {
+      // In door-cut episodes, the end-of-queue notice is owned by the
+      // terminal door-cut handler rather than this advance path.
+      if (_doorCutKeysThisEpisode.isEmpty) {
+        await _endRecoveryQueue();
+      }
+      return _RecoveryAdvanceOutcome.queueEnded;
+    }
+    final nextTrack = next;
     if (prev != null && prev.key != next.key) {
       _closeTrackEvent(prev, completed: false);
+      _resetTrackRetryBudget(prev);
     }
+    if (prev == null || prev.key != next.key) _resetTrackRetryBudget(next);
     _pendingRestoreSeek = null;
     _lastPosition = Duration.zero;
     mediaItem.add(_toMediaItem(next));
@@ -8454,7 +8816,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         ? await build
         : await build.timeout(
             stepDeadline,
-            onTimeout: () => throw _RecoveryStepTimeout(next.key.toString()),
+            onTimeout: () => throw _RecoveryStepTimeout(nextTrack.key.toString()),
           );
     if (built) {
       _stampTrackStarted(next.key);
@@ -8469,6 +8831,25 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       return _RecoveryAdvanceOutcome.deferredToDoorCut;
     }
     return _RecoveryAdvanceOutcome.failed;
+  }
+
+  Future<void> _endRecoveryQueue() async {
+    _recoveryPending = false;
+    _clearPendingRecoveryFields();
+    _probationActive = false;
+    _probationCandidateKey = null;
+    _probationCutPending = false;
+    ++_playGen;
+    _playIntentActive = false;
+    try {
+      await _activePlayer.stop();
+    } catch (_) {}
+    _consecutiveFailures = 0;
+    _consecutiveDoorCuts = 0;
+    _pendingStreakResetKey = null;
+    _doorCutCurrentKey = null;
+    _doorCutKeysThisEpisode.clear();
+    notices.add(l10n.noticeQueueEnded);
   }
 
   /// true bila [cur] adalah trek lahir-dari-potongan dan atribusi
@@ -8502,6 +8883,8 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   /// pernah dicoba.
   Future<void> _enterDoorCutQueueEndedTerminal(Track stuck) async {
     _recoveryPending = false;
+    _clearPendingRecoveryFields();
+    ++_playGen;
     _doorCutCurrentKey = null;
     // Kandidat fallback penggerak percobaan: trek tertahan
     // ini sendiri — satu-satunya trek yang belum pernah dicoba
@@ -8524,6 +8907,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     notices.add(l10n.noticeQueueEnded);
     _consecutiveFailures = 0;
     _consecutiveDoorCuts = 0;
+    _pendingStreakResetKey = null;
     _doorCutKeysThisEpisode.clear();
     try {
       await _activePlayer.stop();
@@ -8595,6 +8979,233 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     }
   }
 
+  static const Duration _recentSeekWindow = Duration(seconds: 15);
+  String? _soundedCommittedKey;
+  Duration _lastSoundedPosition = Duration.zero;
+  DateTime? _lastSoundedAt;
+  bool _lastPositionFromPostCommitIdle = false;
+  String? _recentUserSeekKey;
+  Duration? _recentUserSeekPos;
+  DateTime? _recentUserSeekAt;
+  String? _recoveringMidStreamKey;
+  final Set<String> _midStreamRebuildAttemptedKeys = {};
+
+  @visibleForTesting
+  Duration get debugLastSoundedPosition => _lastSoundedPosition;
+
+  @visibleForTesting
+  DateTime? get debugLastSoundedAt => _lastSoundedAt;
+
+  bool _canRecordSoundedAnchor(
+    AudioPlayer p,
+    String? curKey, {
+    bool requirePlaying = true,
+  }) {
+    if (curKey == null || curKey != _lastCommittedSourceKey) return false;
+    if ((_playerLoadsInFlight[p] ?? 0) != 0) return false;
+    if (_xfMode && _xfInstallBusy) return false;
+    if (p.audioSource == null) return false;
+    if (p.processingState != ProcessingState.ready) return false;
+    if (requirePlaying && !p.playing) return false;
+    return true;
+  }
+
+  void _recordSoundedSampleIfEligible(
+    AudioPlayer p,
+    Duration pos,
+    String? curKey,
+  ) {
+    if (pos <= Duration.zero) return;
+    if (!_canRecordSoundedAnchor(p, curKey, requirePlaying: true)) return;
+    if (_recentUserSeekKey == curKey &&
+        _recentUserSeekAt != null &&
+        _recentUserSeekPos != null &&
+        DateTime.now().difference(_recentUserSeekAt!) <
+            const Duration(milliseconds: 800) &&
+        (pos - _recentUserSeekPos!).abs() > const Duration(seconds: 2)) {
+      return;
+    }
+    _soundedCommittedKey = curKey;
+    _lastSoundedPosition = pos;
+    _lastSoundedAt = DateTime.now();
+  }
+
+  void _clearUserSeekTrack() {
+    _recentUserSeekKey = null;
+    _recentUserSeekPos = null;
+    _recentUserSeekAt = null;
+  }
+
+  String? _lastSeekResetKey;
+
+  void _resetSeekTrackingOnCommittedKey(String key) {
+    if (_recoveringMidStreamKey == key) return;
+    if (_lastSeekResetKey != key) {
+      _lastSeekResetKey = key;
+      _soundedCommittedKey = null;
+      _lastSoundedPosition = Duration.zero;
+      _lastSoundedAt = null;
+      _lastPositionFromPostCommitIdle = false;
+      if (_recentUserSeekKey != key) _clearUserSeekTrack();
+      _midStreamRebuildAttemptedKeys.removeWhere((k) => k != key);
+    }
+  }
+
+  bool _hasRecentUserSeek(String key) {
+    final at = _recentUserSeekAt;
+    if (_recentUserSeekKey != key || at == null) return false;
+    return DateTime.now().difference(at) <= _recentSeekWindow;
+  }
+
+  bool _isOfflineTrack(Track t) =>
+      t.providerId == 'local' || downloadedPaths.containsKey(t.key);
+
+  bool _isPostCommitMidStreamContext(String key) {
+    if (_recoveringMidStreamKey == key) return true;
+    if (key != _lastCommittedSourceKey) return false;
+    return _soundedCommittedKey == key || _hasRecentUserSeek(key);
+  }
+
+  Duration _midStreamRestoreTarget(String attemptKey) {
+    final p = _activePlayer;
+    return resolveMidStreamRestorePosition(
+      attemptKey: attemptKey,
+      recentUserSeekPos:
+          _hasRecentUserSeek(attemptKey) ? _recentUserSeekPos : null,
+      playerState: p.processingState,
+      livePosition: p.position,
+      soundedKey: _soundedCommittedKey,
+      soundedPosition: _lastSoundedPosition,
+      fallbackLastPosition: _lastPosition,
+      fallbackFromPostCommitIdle: _lastPositionFromPostCommitIdle,
+    );
+  }
+
+  Future<bool> _maybeRecoverMidStreamFailure({
+    required Track cur,
+    required Object rawError,
+    required bool isDoorCut,
+    required bool ladderExhausted,
+    required int recoveryGen,
+    required Duration stepDeadline,
+  }) async {
+    if (_stopped || isDoorCut || ladderExhausted || _isOfflineTrack(cur)) {
+      return false;
+    }
+    final attemptKey = cur.key.toString();
+    if (!_isPostCommitMidStreamContext(attemptKey)) return false;
+    if (_midStreamRebuildAttemptedKeys.contains(attemptKey)) return false;
+    if (!isMidStreamRecoverableError(rawError)) return false;
+
+    final initialTarget = _midStreamRestoreTarget(attemptKey);
+    final shouldPlay = _activePlayer.playing ||
+        (_playIntentActive && _lastPauseCause == PauseCause.none);
+    _midStreamRebuildAttemptedKeys.add(attemptKey);
+    _recoveringMidStreamKey = attemptKey;
+    _pendingRestoreSeek = initialTarget;
+    _lastPosition = initialTarget;
+    _lastPositionFromPostCommitIdle = false;
+    _soundedCommittedKey = null;
+    _lastSoundedPosition = Duration.zero;
+    _lastSoundedAt = null;
+
+    final fromRung = _ladder.stickyRung;
+    if (fromRung != LoadLadder.rungMuxedUri) {
+      _ladder.demoteToMuxed();
+      Observability.instance.log(
+        'tangga-demosi-rentang',
+        '"${cur.title}": anak ${fromRung + 1} (${LoadLadder.rungLabel(fromRung)}) → '
+            'anak ${LoadLadder.rungMuxedUri + 1} (${LoadLadder.rungLabel(LoadLadder.rungMuxedUri)}) '
+            'setelah galat rentang tengah (${describeError(rawError)}); '
+            'pulih ke posisi ${initialTarget.inMilliseconds} md',
+      );
+    } else {
+      Observability.instance.log(
+        'bangun-ulang-rentang',
+        '"${cur.title}": bangun ulang bersih anak muxed di posisi '
+            '${initialTarget.inMilliseconds} md (${describeError(rawError)})',
+      );
+    }
+
+    await _clearTrackCachesForRetry(cur.key);
+    if (_stopped || cur.key != engine.current?.key || recoveryGen != _playGen) {
+      _recoveringMidStreamKey = null;
+      _pendingRestoreSeek = null;
+      return true;
+    }
+
+    try {
+      if (_xfMode) {
+        await _xfPlayCurrent(
+          cur,
+          initialPosition: _pendingRestoreSeek ?? initialTarget,
+          gen: recoveryGen,
+          autoplay: shouldPlay,
+        ).timeout(stepDeadline);
+      } else {
+        final rebuilt = await _rebuildTail(gen: recoveryGen).timeout(stepDeadline);
+        if (!rebuilt) {
+          if (_stopped ||
+              cur.key != engine.current?.key ||
+              recoveryGen != _playGen) {
+            return true;
+          }
+          return false;
+        }
+      }
+      if (_stopped ||
+          cur.key != engine.current?.key ||
+          recoveryGen != _playGen) {
+        return true;
+      }
+      final target = _pendingRestoreSeek ?? initialTarget;
+      final diff = (_activePlayer.position - target).abs();
+      if (diff > const Duration(milliseconds: 1500)) {
+        await _activePlayer.seek(target);
+      }
+      if (!_xfMode) {
+        if (shouldPlay && !_player.playing) {
+          _resumeRecoveryPlayback();
+        } else if (!shouldPlay && _player.playing) {
+          await _player.pause();
+        }
+      }
+      unawaited(reassertVisualizer());
+      return true;
+    } catch (_) {
+      if (_stopped || cur.key != engine.current?.key || recoveryGen != _playGen) {
+        return true;
+      }
+      return false;
+    } finally {
+      _recoveringMidStreamKey = null;
+      _pendingRestoreSeek = null;
+    }
+  }
+
+  Future<void> _stopAfterDoorCutRun(String jalur) async {
+    _recoveryPending = false;
+    _clearPendingRecoveryFields();
+    ++_playGen;
+    _lastPauseCause = PauseCause.autoStop;
+    _playIntentActive = false;
+    _autoStopAt = DateTime.now();
+    _probationActive = false;
+    _probationCandidateKey = null;
+    _probationCutPending = false;
+    Observability.instance.log(
+      'berhenti-otomatis',
+      'sebab=potong-beruntun potongan=$_consecutiveDoorCuts '
+          'asli=$_consecutiveFailures jalur=$jalur',
+    );
+    notices.add(l10n.noticeAutoStop);
+    await _activePlayer.stop();
+    _consecutiveFailures = 0;
+    _consecutiveDoorCuts = 0;
+    _pendingStreakResetKey = null;
+    _doorCutKeysThisEpisode.clear();
+  }
+
   /// Ronde 8092 D1 (R1): pintu masuk pemulihan terserial — penjaga
   /// reentri _recovering/_recoveryPending. Panggilan konkuren tidak
   /// berjalan bersamaan: ia menandai _recoveryPending dan kembali;
@@ -8603,7 +9214,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   /// di dalam pemulihan membersihkan penanda tertunda (lihat badan
   /// pemulihan) agar tidak tertelan/dihidupkan lagi oleh penjaga.
   Future<void> _onPlayerError(Object e) async {
-    if (isInterruptionError(e)) return;
+    if (_stopped || isInterruptionError(e)) return;
     final attr = e is _AttributedError ? e : null;
     if (isInterruptionError(attr?.cause ?? e)) return;
     if (_shouldDropAttributedError(attr)) {
@@ -8614,11 +9225,21 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       return;
     }
     if (_recovering) {
+      final incomingKey = attr?.trackKey ?? engine.current?.key.toString();
+      // Replace stale pending fields if recovery has already moved on to the
+      // current track so a new track's door-cut or error isn't dropped under the old key.
+      if (incomingKey != null &&
+          incomingKey == engine.current?.key.toString() &&
+          _recoveryPendingKey != null &&
+          _recoveryPendingKey != incomingKey) {
+        _clearPendingRecoveryFields();
+      }
       _recoveryPending = true;
       // Ronde Bedah Sesi + Change 2: catat atribut trek
       // penghasil galat tertunda (yang pertama mencatat; tidak ditimpa).
-      _recoveryPendingKey ??= attr?.trackKey ?? engine.current?.key.toString();
+      _recoveryPendingKey ??= incomingKey;
       _recoveryPendingGen ??= attr?.gen ?? _playGen;
+      _recoveryPendingError ??= attr?.cause ?? e;
       _recoveryPendingDoorCut |= attr?.isDoorCut ?? false;
       _recoveryPendingUserCommand |= attr?.userCommand ?? false;
       _recoveryPendingLadderExhausted |= attr?.ladderExhausted ?? false;
@@ -8628,22 +9249,29 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     _recoverySuccessKey = null;
     try {
       await _recoverFromPlayerError(e);
+      // Re-arm coherence watchdog so sub-tick retries that drop to idle at the
+      // same position between 1s ticks still register as a fresh zombie episode.
+      _coherence.reset();
     } finally {
       _recovering = false;
       if (_recoveryPending) {
         _recoveryPending = false;
         final pendingKey = _recoveryPendingKey;
         final pendingGen = _recoveryPendingGen;
+        final pendingError = _recoveryPendingError;
         final pendingDoorCut = _recoveryPendingDoorCut;
         final pendingUserCommand = _recoveryPendingUserCommand;
         final pendingLadderExhausted = _recoveryPendingLadderExhausted;
-        _recoveryPendingKey = null;
-        _recoveryPendingGen = null;
-        _recoveryPendingDoorCut = false;
-        _recoveryPendingUserCommand = false;
-        _recoveryPendingLadderExhausted = false;
+        _clearPendingRecoveryFields();
         final currentKey = engine.current?.key.toString();
-        if (pendingKey != null &&
+        // Post-commit death that arrived while recovery was finishing must not be dropped as load-phase noise.
+        final postCommitSilentDeath =
+            pendingKey != null &&
+            currentKey == pendingKey &&
+            _recoverySuccessKey == pendingKey &&
+            _committedTrackDiedSilently(pendingKey);
+        if (!postCommitSilentDeath &&
+            pendingKey != null &&
             (currentKey != pendingKey || _recoverySuccessKey == pendingKey)) {
           Observability.instance.log(
             'galat-susulan-gugur',
@@ -8654,7 +9282,8 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
           unawaited(
             _onPlayerError(
               _AttributedError(
-                StateError('galat susulan tertunda (penjaga reentri D1)'),
+                pendingError ??
+                    StateError('galat susulan tertunda (penjaga reentri D1)'),
                 trackKey: pendingKey,
                 gen: pendingGen,
                 isDoorCut: pendingDoorCut,
@@ -8665,11 +9294,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
           );
         }
       } else {
-        _recoveryPendingKey = null;
-        _recoveryPendingGen = null;
-        _recoveryPendingDoorCut = false;
-        _recoveryPendingUserCommand = false;
-        _recoveryPendingLadderExhausted = false;
+        _clearPendingRecoveryFields();
       }
       _recoverySuccessKey = null;
     }
@@ -8689,29 +9314,9 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     );
   }
 
-  Future<void> _stopAfterDoorCutRun(String jalur) async {
-    _recoveryPending = false;
-    _lastPauseCause = PauseCause.autoStop;
-    _playIntentActive = false;
-    _autoStopAt = DateTime.now();
-    _probationActive = false;
-    _probationCandidateKey = null;
-    _probationCutPending = false;
-    Observability.instance.log(
-      'berhenti-otomatis',
-      'sebab=potong-beruntun potongan=$_consecutiveDoorCuts '
-          'asli=$_consecutiveFailures jalur=$jalur',
-    );
-    notices.add(l10n.noticeAutoStop);
-    await _activePlayer.stop();
-    _consecutiveFailures = 0;
-    _consecutiveDoorCuts = 0;
-    _doorCutKeysThisEpisode.clear();
-  }
-
   Future<void> _recoverFromPlayerError(Object e) async {
     // v4.3: galat interupsi (muat disela) bukan kegagalan putar — diamkan.
-    if (isInterruptionError(e)) return;
+    if (_stopped || isInterruptionError(e)) return;
     final attr = e is _AttributedError ? e : null;
     final rawError = attr?.cause ?? e;
     if (isInterruptionError(rawError)) return;
@@ -8724,47 +9329,86 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       );
       return;
     }
-    final recoveryGen = _playGen;
+    var recoveryGen = _playGen;
     final isDoorCut = attr?.isDoorCut ?? false;
     // Kiriman serah-terima kepala perintah
     // melewati cabang coba-lagi dan cabang kemajuan-tangga —
     // tangganya baru saja dihabiskan penuh oleh perintah — dan
     // masuk langsung ke blok penghitungan di bawah.
     final ladderExhausted = attr?.ladderExhausted ?? false;
-    final probationAttempt = _probationActive;
-    if (!isDoorCut) GateMetrics.instance.recordFailure();
-    // Galat asli atas trek aktif membersihkan tanda
-    // lahir-dari-potongan: episode trek ini kini asli.
-    if (!isDoorCut) _doorCutCurrentKey = null;
+    final attemptKey = cur.key.toString();
+    final probationAttempt =
+        _probationActive && _probationCandidateKey == attemptKey;
     // Tenggat langkah dinilai saat pemulihan ini dimulai; coba ulang
     // dan kemajuan di bawah sama-sama diawasi tenggat ini.
     final stepDeadline = _recoveryStepDeadline;
+    if (await _maybeRecoverMidStreamFailure(
+      cur: cur,
+      rawError: rawError,
+      isDoorCut: isDoorCut,
+      ladderExhausted: ladderExhausted,
+      recoveryGen: recoveryGen,
+      stepDeadline: stepDeadline,
+    )) {
+      return;
+    }
+    final isFirstGenuineError =
+        !isDoorCut && (_urlAttempts[attemptKey] ?? 0) == 0;
+    if (isFirstGenuineError) {
+      if (!isDoorCut) GateMetrics.instance.recordFailure();
+    }
+    // Galat asli atas trek aktif membersihkan tanda
+    // lahir-dari-potongan: episode trek ini kini asli.
+    if (!isDoorCut) _doorCutCurrentKey = null;
     if (_xfMode) {
       // Kiriman potongan mencatat kind
       // keluarganya ('pemulihan-potong'); kind asli eksklusif
-      // untuk atribusi asli.
+      // untuk atribusi asli pada galat pertama episode trek.
       Observability.instance.log(
-        isDoorCut ? 'pemulihan-potong' : 'player-error-xf',
+        isDoorCut
+            ? 'pemulihan-potong'
+            : (isFirstGenuineError ? 'player-error-xf' : 'pemulihan-coba-ulang'),
         isDoorCut
             ? '"${cur.title}": ${describeError(rawError)} mode=xf'
-            : '${cur.title}: ${describeError(rawError)}',
+            : (isFirstGenuineError
+                ? '${cur.title}: ${describeError(rawError)}'
+                : '${cur.title}: ${describeError(rawError)} mode=xf'),
       );
-      final attemptKey = cur.key.toString();
-      final attempts = (_urlAttempts[attemptKey] ?? 0) + 1;
-      _urlAttempts[attemptKey] = attempts;
+      final attempts =
+          isDoorCut ? 0 : (_urlAttempts[attemptKey] ?? 0) + 1;
+      if (!isDoorCut) _urlAttempts[attemptKey] = attempts;
       final suspectHonored = networkSuspect;
-      if (attempts <= 2 &&
+      final advances = _ladderAdvances[attemptKey] ?? 0;
+      final canAdvance =
+          attempts > 1 && advances < LoadLadder.rungCount - 1;
+      if (!isDoorCut &&
+          attempts <= _maxSameTrackRecoveries &&
+          (attempts == 1 || canAdvance) &&
           !ladderExhausted &&
           !suspectHonored &&
           cur.providerId != 'local') {
+        if (canAdvance) {
+          _ladderAdvances[attemptKey] = advances + 1;
+          final from = _ladder.stickyRung;
+          final to = _ladder.advance();
+          Observability.instance.log(
+            'tangga-muat-maju',
+            '"${cur.title}": anak ${from + 1} (${LoadLadder.rungLabel(from)}) → anak ${to + 1} (${LoadLadder.rungLabel(to)}) setelah galat putar berulang',
+          );
+          notices.add(l10n.noticeTryingOtherPath(cur.title));
+        }
         if (_resolvedDirect[cur.key] == true) _noteDirectRejected(cur);
-        await db.clearStreamCacheFor(cur.key);
+        await _clearTrackCachesForRetry(cur.key);
         if (cur.key != engine.current?.key || recoveryGen != _playGen) return;
         try {
           await _xfPlayCurrent(cur, honorDoor: false).timeout(stepDeadline);
           if (cur.key != engine.current?.key || recoveryGen != _playGen) return;
           unawaited(reassertVisualizer());
           return;
+        } on TimeoutException {
+          final nextGen = _supersedeTimedOutRecoveryAttempt(recoveryGen);
+          if (nextGen == null || cur.key != engine.current?.key) return;
+          recoveryGen = nextGen;
         } catch (_) {
           if (cur.key != engine.current?.key || recoveryGen != _playGen) return;
         }
@@ -8790,9 +9434,11 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       } else {
         if (suspectHonored) _honorSuspectRecovery(cur, jalur: 'crossfade');
         _consecutiveFailures++;
+        _pendingStreakResetKey = null;
         notices.add(l10n.noticeSkippedUnplayable(cur.title));
         if (_consecutiveFailures >= 3 || probationAttempt) {
           _recoveryPending = false;
+          _clearPendingRecoveryFields();
           _lastPauseCause = PauseCause.autoStop;
           _playIntentActive = false;
           _autoStopAt = DateTime.now();
@@ -8807,6 +9453,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
           await _activePlayer.stop();
           _consecutiveFailures = 0;
           _consecutiveDoorCuts = 0;
+          _pendingStreakResetKey = null;
           _doorCutKeysThisEpisode.clear();
           return;
         }
@@ -8814,11 +9461,15 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       try {
         await _xfSkipNext(stepDeadline: stepDeadline);
       } on _RecoveryStepTimeout catch (rt) {
-        await _routeRecoveryStepTimeout(rt.trackKey);
+        await _routeRecoveryStepTimeout(
+          rt.trackKey,
+          expectedGen: recoveryGen,
+        );
       } catch (e) {
         await _routeRecoveryAdvanceFailure(
           e,
           attemptedKey: engine.current?.key.toString() ?? attemptKey,
+          expectedGen: recoveryGen,
         );
       }
       return;
@@ -8834,35 +9485,50 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         'pemulihan-potong',
         '"${cur.title}": ${describeError(rawError)} mode=gapless',
       );
-    } else {
+    } else if (isFirstGenuineError) {
       Observability.instance.log(
       'player-error',
       '${cur.title}: ${describeError(rawError)}',
       );
+    } else {
+      Observability.instance.log(
+        'pemulihan-coba-ulang',
+        '${cur.title}: ${describeError(rawError)} mode=gapless',
+      );
     }
-    final attemptKey = cur.key.toString();
-    final attempts = (_urlAttempts[attemptKey] ?? 0) + 1;
-    _urlAttempts[attemptKey] = attempts;
+    final attempts =
+        isDoorCut ? 0 : (_urlAttempts[attemptKey] ?? 0) + 1;
+    if (!isDoorCut) _urlAttempts[attemptKey] = attempts;
     final suspectHonored = networkSuspect;
     final anchorPoisoned = _anchorBuildFailedKeys.contains(attemptKey);
-    if (attempts <= 2 &&
+    if (!isDoorCut &&
+        attempts == 1 &&
         !ladderExhausted &&
         !anchorPoisoned &&
         !suspectHonored &&
         cur.providerId != 'local') {
       if (_resolvedDirect[cur.key] == true) _noteDirectRejected(cur);
-      await db.clearStreamCacheFor(cur.key);
+      await _clearTrackCachesForRetry(cur.key);
       if (cur.key != engine.current?.key || recoveryGen != _playGen) return;
       var rebuilt = false;
       try {
         rebuilt = await _rebuildTail(gen: _playGen).timeout(stepDeadline);
+      } on TimeoutException {
+        final nextGen = _supersedeTimedOutRecoveryAttempt(recoveryGen);
+        if (nextGen == null || cur.key != engine.current?.key) return;
+        recoveryGen = nextGen;
       } catch (_) {
         if (cur.key != engine.current?.key || recoveryGen != _playGen) return;
         _anchorBuildFailedKeys.add(attemptKey);
       }
       if (rebuilt) {
+        if (_stopped ||
+            cur.key != engine.current?.key ||
+            recoveryGen != _playGen) {
+          return;
+        }
         _anchorBuildFailedKeys.remove(attemptKey);
-        await _player.play();
+        _resumeRecoveryPlayback();
         unawaited(reassertVisualizer());
         return;
       }
@@ -8881,7 +9547,9 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       _anchorBuildFailedKeys.add(attemptKey);
     }
     final advances = _ladderAdvances[attemptKey] ?? 0;
-    if (attempts > 2 &&
+    if (!isDoorCut &&
+        attempts > 1 &&
+        attempts <= _maxSameTrackRecoveries &&
         !ladderExhausted &&
         !anchorPoisoned &&
         !suspectHonored &&
@@ -8890,24 +9558,32 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       _ladderAdvances[attemptKey] = advances + 1;
       final from = _ladder.stickyRung;
       final to = _ladder.advance();
-      _urlAttempts[attemptKey] = 0;
       Observability.instance.log(
         'tangga-muat-maju',
         '"${cur.title}": anak ${from + 1} (${LoadLadder.rungLabel(from)}) → anak ${to + 1} (${LoadLadder.rungLabel(to)}) setelah galat putar berulang',
       );
       notices.add(l10n.noticeTryingOtherPath(cur.title));
-      await db.clearStreamCacheFor(cur.key);
+      await _clearTrackCachesForRetry(cur.key);
       if (cur.key != engine.current?.key || recoveryGen != _playGen) return;
       var rebuilt = false;
       try {
         rebuilt = await _rebuildTail(gen: _playGen).timeout(stepDeadline);
+      } on TimeoutException {
+        final nextGen = _supersedeTimedOutRecoveryAttempt(recoveryGen);
+        if (nextGen == null || cur.key != engine.current?.key) return;
+        recoveryGen = nextGen;
       } catch (_) {
         if (cur.key != engine.current?.key || recoveryGen != _playGen) return;
         _anchorBuildFailedKeys.add(attemptKey);
       }
       if (rebuilt) {
+        if (_stopped ||
+            cur.key != engine.current?.key ||
+            recoveryGen != _playGen) {
+          return;
+        }
         _anchorBuildFailedKeys.remove(attemptKey);
-        await _player.play();
+        _resumeRecoveryPlayback();
         unawaited(reassertVisualizer());
         return;
       }
@@ -8938,9 +9614,11 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     } else {
       if (suspectHonored) _honorSuspectRecovery(cur, jalur: 'gapless');
       _consecutiveFailures++;
+      _pendingStreakResetKey = null;
       notices.add(l10n.noticeSkippedUnplayable(cur.title));
       if (_consecutiveFailures >= 3 || probationAttempt) {
         _recoveryPending = false;
+        _clearPendingRecoveryFields();
         _lastPauseCause = PauseCause.autoStop;
         _playIntentActive = false;
         _autoStopAt = DateTime.now();
@@ -8955,6 +9633,7 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         await _player.stop();
         _consecutiveFailures = 0;
         _consecutiveDoorCuts = 0;
+        _pendingStreakResetKey = null;
         _doorCutKeysThisEpisode.clear();
         return;
       }
@@ -8967,10 +9646,14 @@ class ClaiAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         await _routeRecoveryAdvanceFailure(
           StateError('kemajuan pemulihan gapless gagal membangun'),
           attemptedKey: engine.current?.key.toString() ?? attemptKey,
+          expectedGen: recoveryGen,
         );
       }
     } on _RecoveryStepTimeout catch (rt) {
-      await _routeRecoveryStepTimeout(rt.trackKey);
+      await _routeRecoveryStepTimeout(
+        rt.trackKey,
+        expectedGen: recoveryGen,
+      );
     }
   }
 

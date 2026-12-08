@@ -222,7 +222,12 @@ void main() {
       final b = body(handler, 'void _closeTrackEvent(Track t,',
           '// ---------------- isi ulang Putar Otomatis ----------------');
       expect(b.contains('bool fireNaturalEnd = true'), isTrue);
-      expect(b.contains('if (completed && fireNaturalEnd)'), isTrue);
+      final completedAt = b.indexOf('if (completed) {');
+      final naturalAt = b.indexOf('if (fireNaturalEnd) {', completedAt);
+      final callAt = b.indexOf('onNaturalTrackEnd?.call();', naturalAt);
+      expect(completedAt, greaterThanOrEqualTo(0));
+      expect(naturalAt, greaterThan(completedAt));
+      expect(callAt, greaterThan(naturalAt));
     });
 
     test('(16) jalur crossfade menutup skip dengan completed: false '

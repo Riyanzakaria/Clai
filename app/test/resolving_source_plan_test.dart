@@ -1,16 +1,27 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:clai/domain/models.dart';
 import 'package:clai/player/resolving_audio_source.dart';
 import 'package:clai/providers/ytmusic/innertube.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:just_audio/just_audio.dart';
+// ignore: depend_on_referenced_packages
+import 'package:just_audio_platform_interface/just_audio_platform_interface.dart';
 
 /// Uji matematika rentang ResolvingAudioSource (v4.1) terhadap kontrak proxy
 /// just_audio 0.10.6 (_proxyHandlerForSource): bila ExoPlayer mengirim Range dan
 /// offset != null, proxy menghitung offset + contentLength! - 1 — contentLength
 /// null = handler runtuh = "(0) Source error". Rencana di sini harus selalu aman.
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+      .setMockMethodCallHandler(
+    const MethodChannel('com.ryanheise.audio_session'),
+    (call) async => null,
+  );
   group('parseContentRange', () {
     test('bentuk standar terurai penuh', () {
       final cr = parseContentRange('bytes 0-1023/4300517');
@@ -184,6 +195,224 @@ void main() {
               FetchedBytes(statusCode: 403, contentLength: 0, body: const Stream.empty()));
       expect(() => src.request(0, null), throwsA(predicate((e) => e.toString().contains('403'))));
     });
+
+    test('sudah menyajikan byte utama → request(0, null) berikutnya yang 403 pun TIDAK beralih ke cadangan', () async {
+      var fallbackCalls = 0;
+      var allowPrimary = true;
+      final src = ResolvingAudioSource(
+        track,
+        () async => info('https://contoh/adaptif'),
+        resolveFallback: () async {
+          fallbackCalls++;
+          return info('https://contoh/muxed');
+        },
+        fetcher: (uri, {required start, required endInclusive}) async {
+          if (uri.path.contains('adaptif') && allowPrimary) {
+            return FetchedBytes(
+              statusCode: 206,
+              contentLength: 10,
+              contentRange: 'bytes $start-${start + 9}/100',
+              body: Stream.value(List.filled(10, 0xAA)),
+            );
+          }
+          return FetchedBytes(statusCode: 403, contentLength: 0, body: const Stream.empty());
+        },
+      )..retryDelays = [Duration.zero, Duration.zero];
+      await src.request(0, null);
+      expect(src.hasServedPrimaryBytes, isTrue);
+      allowPrimary = false;
+      await expectLater(src.request(0, null), throwsException);
+      expect(src.fallbackActive, isFalse);
+      expect(fallbackCalls, 0);
+    });
+
+    test('cadangan muxed aktif → permintaan terbuka (end null) tidak dipotong 1 MiB, permintaan terbatas tetap terbatas', () async {
+      final seenEnds = <int?>[];
+      final src = ResolvingAudioSource(
+        track,
+        () async => info('https://contoh/adaptif'),
+        resolveFallback: () async => info('https://contoh/muxed'),
+        fetcher: (uri, {required start, required endInclusive}) async =>
+            FetchedBytes(statusCode: 403, contentLength: 0, body: const Stream.empty()),
+        openFetcher: (uri, {required start, required endInclusive}) async {
+          seenEnds.add(endInclusive);
+          final len = endInclusive == null ? 1500000 : (endInclusive - start + 1);
+          return FetchedBytes(
+            statusCode: endInclusive == null && start == 0 ? 200 : 206,
+            contentLength: len,
+            contentRange: endInclusive == null && start == 0
+                ? null
+                : 'bytes $start-${start + len - 1}/2500000',
+            body: Stream.value(List.filled(len, 0xBB)),
+          );
+        },
+      )..retryDelays = [Duration.zero, Duration.zero];
+
+      final rOpen = await src.request(0, null);
+      expect(src.fallbackActive, isTrue);
+      expect(seenEnds.last, isNull);
+      expect(rOpen.contentLength, 1500000);
+
+      final rBounded = await src.request(100, 350);
+      expect(seenEnds.last, 349);
+      expect(rBounded.contentLength, 250);
+
+      final rSeekOpen = await src.request(500000, null);
+      expect(seenEnds.last, isNull);
+      expect(rSeekOpen.contentLength, 1500000);
+    });
+  });
+
+  group('Proksi nyata just_audio + ResolvingAudioSource (pola byte terukur)', () {
+    test('0xAA di byte 0 + 403 di offset seek → proksi 500, nol byte 0xBB terselip; fallback byte 0 mengucur >1 MiB 0xBB', () async {
+      const total = 1400000; // > 1 MiB
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      server.listen((req) async {
+        final range = req.headers.value(HttpHeaders.rangeHeader);
+        if (req.uri.path == '/adaptif') {
+          final m = range == null ? null : RegExp(r'bytes=(\d+)-(\d*)').firstMatch(range);
+          final start = m == null ? 0 : int.parse(m.group(1)!);
+          if (start > 0) {
+            req.response.statusCode = HttpStatus.forbidden;
+            await req.response.close();
+            return;
+          }
+          final endStr = m?.group(2);
+          final end = (endStr == null || endStr.isEmpty) ? total - 1 : int.parse(endStr);
+          final cappedEnd = end >= total ? total - 1 : end;
+          final len = cappedEnd - start + 1;
+          req.response.statusCode = HttpStatus.partialContent;
+          req.response.headers.set(HttpHeaders.contentRangeHeader, 'bytes $start-$cappedEnd/$total');
+          req.response.contentLength = len;
+          req.response.add(List.filled(len, 0xAA));
+          await req.response.close();
+          return;
+        }
+        // /muxed: layani GET penuh (tanpa Range) & open Range bytes=<start>-
+        if (range == null) {
+          req.response.statusCode = HttpStatus.ok;
+          req.response.contentLength = total;
+          req.response.add(List.filled(total, 0xBB));
+          await req.response.close();
+          return;
+        }
+        final m = RegExp(r'bytes=(\d+)-(\d*)').firstMatch(range)!;
+        final start = int.parse(m.group(1)!);
+        final endStr = m.group(2);
+        final end = (endStr == null || endStr.isEmpty) ? total - 1 : int.parse(endStr);
+        final cappedEnd = end >= total ? total - 1 : end;
+        final len = cappedEnd - start + 1;
+        req.response.statusCode = HttpStatus.partialContent;
+        req.response.headers.set(HttpHeaders.contentRangeHeader, 'bytes $start-$cappedEnd/$total');
+        req.response.contentLength = len;
+        req.response.add(List.filled(len, 0xBB));
+        await req.response.close();
+      });
+
+      final origPlatform = JustAudioPlatform.instance;
+      final fake = _ProxyCapturePlatform();
+      JustAudioPlatform.instance = fake;
+      HttpOverrides.global = null;
+      final player = AudioPlayer(useProxyForRequestHeaders: false);
+      final client = HttpClient();
+      try {
+        const tr = Track(key: TrackKey('ytmusic', 'p'), title: 'Proksi', artistNames: 'A', playableRef: 'p');
+        StreamInfo sInfo(String path, int itag) => StreamInfo(
+              url: 'http://127.0.0.1:${server.port}$path',
+              mimeType: 'audio/mp4',
+              itag: itag,
+              expiresAt: DateTime.now().add(const Duration(hours: 1)),
+            );
+
+        // Kasus 1: adaptif sukses di byte 0 (0xAA), lalu seek di rentang tengah ditolak 403 -> proksi 500, nol 0xBB.
+        final src1 = ResolvingAudioSource(
+          tr,
+          () async => sInfo('/adaptif', 251),
+          resolveFallback: () async => sInfo('/muxed', 18),
+        )..retryDelays = [Duration.zero, Duration.zero];
+        await player.setAudioSource(src1, preload: true);
+        final proxyUri1 = Uri.parse(fake.lastLoadedUri!);
+
+        final r0 = await _httpGetRange(client, proxyUri1, 'bytes=0-');
+        expect(r0.status, HttpStatus.partialContent);
+        expect(r0.bytes.length, ResolvingAudioSource.maxChunkBytes);
+        expect(r0.bytes.every((b) => b == 0xAA), isTrue);
+
+        final rSeek = await _httpGetRange(client, proxyUri1, 'bytes=${ResolvingAudioSource.maxChunkBytes}-');
+        expect(rSeek.status, HttpStatus.internalServerError);
+        expect(rSeek.bytes.where((b) => b == 0xBB), isEmpty);
+      } finally {
+        client.close(force: true);
+        await player.dispose();
+        JustAudioPlatform.instance = origPlatform;
+        await server.close(force: true);
+      }
+    });
+
+    test('proksi nyata just_audio: adaptif 403 di byte 0 → fallback muxed mengalir utuh > 1 MiB (0xBB)', () async {
+      const total = 1400000;
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      server.listen((req) async {
+        if (req.uri.path == '/adaptif') {
+          req.response.statusCode = HttpStatus.forbidden;
+          await req.response.close();
+          return;
+        }
+        final range = req.headers.value(HttpHeaders.rangeHeader);
+        if (range == null) {
+          req.response.statusCode = HttpStatus.ok;
+          req.response.contentLength = total;
+          req.response.add(List.filled(total, 0xBB));
+          await req.response.close();
+          return;
+        }
+        final m = RegExp(r'bytes=(\d+)-(\d*)').firstMatch(range)!;
+        final start = int.parse(m.group(1)!);
+        final endStr = m.group(2);
+        final end = (endStr == null || endStr.isEmpty) ? total - 1 : int.parse(endStr);
+        final cappedEnd = end >= total ? total - 1 : end;
+        final len = cappedEnd - start + 1;
+        req.response.statusCode = HttpStatus.partialContent;
+        req.response.headers.set(HttpHeaders.contentRangeHeader, 'bytes $start-$cappedEnd/$total');
+        req.response.contentLength = len;
+        req.response.add(List.filled(len, 0xBB));
+        await req.response.close();
+      });
+
+      final origPlatform = JustAudioPlatform.instance;
+      final fake = _ProxyCapturePlatform();
+      JustAudioPlatform.instance = fake;
+      HttpOverrides.global = null;
+      final player = AudioPlayer(useProxyForRequestHeaders: false);
+      final client = HttpClient();
+      try {
+        const tr = Track(key: TrackKey('ytmusic', 'm'), title: 'Mux', artistNames: 'A', playableRef: 'm');
+        StreamInfo sInfo(String path, int itag) => StreamInfo(
+              url: 'http://127.0.0.1:${server.port}$path',
+              mimeType: 'audio/mp4',
+              itag: itag,
+              expiresAt: DateTime.now().add(const Duration(hours: 1)),
+            );
+        final src = ResolvingAudioSource(
+          tr,
+          () async => sInfo('/adaptif', 251),
+          resolveFallback: () async => sInfo('/muxed', 18),
+        )..retryDelays = [Duration.zero, Duration.zero];
+        await player.setAudioSource(src, preload: true);
+        final proxyUri = Uri.parse(fake.lastLoadedUri!);
+
+        final r0 = await _httpGetRange(client, proxyUri, 'bytes=0-');
+        expect(src.fallbackActive, isTrue);
+        expect(r0.status, HttpStatus.partialContent);
+        expect(r0.bytes.length, total); // > 1 MiB, tidak terpotong ke 1 MiB
+        expect(r0.bytes.every((b) => b == 0xBB), isTrue);
+      } finally {
+        client.close(force: true);
+        await player.dispose();
+        JustAudioPlatform.instance = origPlatform;
+        await server.close(force: true);
+      }
+    });
   });
 
   test('pickMuxedFallbackFormat: itag 18 dari fixture player ANDROID', () {
@@ -193,4 +422,116 @@ void main() {
     expect(fb!.mimeType, 'video/mp4');
     expect(fb.url, startsWith('https://'));
   });
+}
+
+Future<({int status, List<int> bytes})> _httpGetRange(
+    HttpClient client, Uri uri, String range) async {
+  final req = await client.getUrl(uri);
+  req.headers.set(HttpHeaders.rangeHeader, range);
+  final res = await req.close();
+  final body = await res.expand((c) => c).toList();
+  return (status: res.statusCode, bytes: body);
+}
+
+class _ProxyCapturePlatform extends JustAudioPlatform {
+  String? lastLoadedUri;
+
+  @override
+  Future<AudioPlayerPlatform> init(InitRequest request) async =>
+      _ProxyCapturePlayer(request.id, (uri) => lastLoadedUri = uri);
+
+  @override
+  Future<DisposePlayerResponse> disposePlayer(DisposePlayerRequest request) async =>
+      DisposePlayerResponse();
+
+  @override
+  Future<DisposeAllPlayersResponse> disposeAllPlayers(
+          DisposeAllPlayersRequest request) async =>
+      DisposeAllPlayersResponse();
+}
+
+class _ProxyCapturePlayer extends AudioPlayerPlatform {
+  _ProxyCapturePlayer(super.id, this.onUri);
+  final void Function(String uri) onUri;
+  final _ev = StreamController<PlaybackEventMessage>.broadcast();
+  final _data = StreamController<PlayerDataMessage>.broadcast();
+
+  @override
+  Stream<PlaybackEventMessage> get playbackEventMessageStream => _ev.stream;
+
+  @override
+  Stream<PlayerDataMessage> get playerDataMessageStream => _data.stream;
+
+  @override
+  Future<LoadResponse> load(LoadRequest request) async {
+    AudioSourceMessage msg = request.audioSourceMessage;
+    while (msg is ConcatenatingAudioSourceMessage && msg.children.isNotEmpty) {
+      msg = msg.children.first;
+    }
+    if (msg is UriAudioSourceMessage) onUri(msg.uri);
+    _ev.add(PlaybackEventMessage(
+      processingState: ProcessingStateMessage.ready,
+      updateTime: DateTime.now(),
+      updatePosition: Duration.zero,
+      bufferedPosition: Duration.zero,
+      duration: const Duration(seconds: 30),
+      icyMetadata: null,
+      currentIndex: 0,
+      androidAudioSessionId: null,
+    ));
+    return LoadResponse(duration: const Duration(seconds: 30));
+  }
+
+  @override
+  Future<SetVolumeResponse> setVolume(SetVolumeRequest request) async =>
+      SetVolumeResponse();
+  @override
+  Future<SetSpeedResponse> setSpeed(SetSpeedRequest request) async =>
+      SetSpeedResponse();
+  @override
+  Future<SetPitchResponse> setPitch(SetPitchRequest request) async =>
+      SetPitchResponse();
+  @override
+  Future<SetSkipSilenceResponse> setSkipSilence(
+          SetSkipSilenceRequest request) async =>
+      SetSkipSilenceResponse();
+  @override
+  Future<SetLoopModeResponse> setLoopMode(SetLoopModeRequest request) async =>
+      SetLoopModeResponse();
+  @override
+  Future<SetShuffleModeResponse> setShuffleMode(
+          SetShuffleModeRequest request) async =>
+      SetShuffleModeResponse();
+  @override
+  Future<SetShuffleOrderResponse> setShuffleOrder(
+          SetShuffleOrderRequest request) async =>
+      SetShuffleOrderResponse();
+  @override
+  Future<SetAutomaticallyWaitsToMinimizeStallingResponse>
+      setAutomaticallyWaitsToMinimizeStalling(
+              SetAutomaticallyWaitsToMinimizeStallingRequest request) async =>
+          SetAutomaticallyWaitsToMinimizeStallingResponse();
+  @override
+  Future<SetCanUseNetworkResourcesForLiveStreamingWhilePausedResponse>
+      setCanUseNetworkResourcesForLiveStreamingWhilePaused(
+              SetCanUseNetworkResourcesForLiveStreamingWhilePausedRequest
+                  request) async =>
+          SetCanUseNetworkResourcesForLiveStreamingWhilePausedResponse();
+  @override
+  Future<SetPreferredPeakBitRateResponse> setPreferredPeakBitRate(
+          SetPreferredPeakBitRateRequest request) async =>
+      SetPreferredPeakBitRateResponse();
+  @override
+  Future<SetAllowsExternalPlaybackResponse> setAllowsExternalPlayback(
+          SetAllowsExternalPlaybackRequest request) async =>
+      SetAllowsExternalPlaybackResponse();
+  @override
+  Future<SeekResponse> seek(SeekRequest request) async => SeekResponse();
+
+  @override
+  Future<DisposeResponse> dispose(DisposeRequest request) async {
+    await _ev.close();
+    await _data.close();
+    return DisposeResponse();
+  }
 }

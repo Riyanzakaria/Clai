@@ -220,6 +220,15 @@ class LoadLadder {
     return _sticky;
   }
 
+  /// Demosikan pemenang lengket langsung ke anak muxed ([rungMuxedUri]):
+  /// dipakai pemulihan galat rentang-tengah pasca-komit agar lagu yang
+  /// sudah berbunyi di jalur adaptif dibangun ulang langsung sebagai sumber muxed.
+  int demoteToMuxed() {
+    _sticky = rungMuxedUri;
+    _probeWins = 0;
+    return _sticky;
+  }
+
   /// Kembalikan pemenang lengket ke anak adaptif (Tahap 3): dipanggil
   /// saat resolver DIRECT terbukti pulih sesudah penolakan — tanpa ini,
   /// SATU 403 transien saat muat mendemosi jalur adaptif untuk seluruh

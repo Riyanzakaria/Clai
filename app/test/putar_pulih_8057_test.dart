@@ -236,10 +236,10 @@ void main() {
               'setiap situs panggil wajib meneruskan generasi (klaim baru '
               'atau generasi berjalan) — panggilan polos menghidupkan lagi '
               'penyakit sentak-balik 8057');
-      expect(count(src, '_rebuildTail(gen:'), 4,
-          reason: 'empat situs panggil: lanjut otomatis, sinkron '
-              'mutasi, pemulihan galat ×2 (B-02 memindahkan skipToNext '
-              'ke takeNextForCrossfade + _buildOrNotify)');
+      expect(count(src, '_rebuildTail(gen:'), 5,
+          reason: 'lima situs panggil: lanjut otomatis, sinkron '
+              'mutasi, pemulihan galat ×2, bangun ulang bersih rentang tengah '
+              '(B-02 memindahkan skipToNext ke takeNextForCrossfade + _buildOrNotify)');
     });
   });
 

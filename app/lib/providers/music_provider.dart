@@ -58,6 +58,12 @@ abstract interface class FreshResolution {
   Future<StreamInfo?> resolveMuxedFallbackFresh(Track track);
 }
 
+/// Optional provider capability to drop in-memory muxed fallback caches
+/// for a track before a recovery retry.
+abstract interface class MuxedCacheInvalidator {
+  void clearMuxedCacheFor(TrackKey key);
+}
+
 /// Satu percobaan klien pada rantai resolusi — bahan laporan Diagnostik Putar (v4.1).
 class ClientAttempt {
   final String client;

@@ -13,6 +13,7 @@ import '../core/artwork.dart';
 import '../core/tokens.dart';
 import '../services/ambient_theme.dart';
 import '../services/waveform.dart';
+import '../player/audio_handler.dart';
 import '../player/queue_engine.dart' as qe;
 import '../l10n/l10n.dart';
 import 'cover_accent_glow.dart';
@@ -359,68 +360,7 @@ class _LegacyPlayerSheet extends ConsumerWidget {
               ),
             ]),
             const SizedBox(height: 10),
-            StreamBuilder<Duration>(
-              stream: handler.positionStream,
-              builder: (context, pos) {
-                final dur = item.duration ?? Duration.zero;
-                final p = pos.data ?? Duration.zero;
-                return Column(children: [
-                  SliderTheme(
-                    data: SliderTheme.of(context).copyWith(
-                      trackHeight: 4, thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 7),
-                      overlayShape: const RoundSliderOverlayShape(overlayRadius: 16),
-                      trackShape: const RoundedRectSliderTrackShape(),
-                      activeTrackColor: ClaiColors.signal, inactiveTrackColor: ClaiColors.surface3, thumbColor: ClaiColors.signal),
-                    child: Semantics(
-                      label: context.l10n.a11ySeek,
-                      child: Slider(
-                        value: dur.inMilliseconds == 0 ? 0 : (p.inMilliseconds / dur.inMilliseconds).clamp(0, 1),
-                        onChanged: dur.inMilliseconds == 0 ? null : (v) => handler.seek(Duration(milliseconds: (v * dur.inMilliseconds).round())),
-                      ),
-                    ),
-                  ),
-                  Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-                    Text(formatDuration(p), style: const TextStyle(fontSize: 12, color: ClaiColors.inkSecondary, fontFeatures: [FontFeature.tabularFigures()])),
-                    StreamBuilder<PlaybackState>(
-                      stream: handler.playbackState.stream,
-                      initialData: handler.playbackState.valueOrNull,
-                      builder: (context, ps) {
-                        final st = ps.data?.processingState;
-                        final buffering = st == AudioProcessingState.buffering ||
-                            st == AudioProcessingState.loading ||
-                            // Ronde Niat-Putar: muat dari keadaan jeda tidak
-                            // menaikkan processingState terbitan —
-                            // slot (dan string jaringan C4) harus
-                            // tetap bisa tampil selama mesin
-                            // memperjuangkan muat trek berjalan.
-                            handler.loadInFlight ||
-                            // Ronde Pemulihan:
-                            // niat hidup + pemain diam + suspect segar
-                            // walau sumber terkomit & state terbitan idle.
-                            handler.loadSuspectStalled;
-                        // D-25: slot status hanya bicara bila buffering
-                        // bertahan >5 dtk (DS 6.9) — bukan kedip seketika.
-                        // (Bitrate D-18 dicabut Ronde 8097 — lihat
-                        // _StatusSlot.)
-                        return _StatusSlot(
-                          buffering: buffering,
-                          bufferingLabel: st == AudioProcessingState.loading
-                              ? context.l10n.commonLoading
-                              : context.l10n.playerBuffering,
-                          // Ronde Bedah Sesi: sesudah
-                          // >5 dtk (gerbang tampil slot ini sendiri)
-                          // DAN handler menyatakan jaringan dicurigai,
-                          // teksnya kalimat jujur soal koneksi.
-                          networkSuspect: handler.networkSuspect,
-                          networkLabel: context.l10n.playerNetworkTrouble,
-                        );
-                      },
-                    ),
-                    Text(dur == Duration.zero ? '–' : '-${formatDuration(dur - p)}', style: const TextStyle(fontSize: 12, color: ClaiColors.inkSecondary, fontFeatures: [FontFeature.tabularFigures()])),
-                  ]),
-                ]);
-              },
-            ),
+            _LegacySeekBar(handler: handler, item: item),
             const SizedBox(height: 6),
             StreamBuilder<PlaybackState>(
               stream: handler.playbackState.stream,
@@ -1747,4 +1687,123 @@ class _VinylPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_VinylPainter old) => old.labelColor != labelColor;
+}
+
+class _LegacySeekBar extends StatefulWidget {
+  const _LegacySeekBar({required this.handler, required this.item});
+  final ClaiAudioHandler handler;
+  final MediaItem item;
+
+  @override
+  State<_LegacySeekBar> createState() => _LegacySeekBarState();
+}
+
+class _LegacySeekBarState extends State<_LegacySeekBar> {
+  double? _dragFraction;
+
+  @override
+  Widget build(BuildContext context) {
+    final handler = widget.handler;
+    return StreamBuilder<Duration>(
+      stream: handler.positionStream,
+      builder: (context, pos) {
+        final dur = widget.item.duration ?? Duration.zero;
+        final live = pos.data ?? Duration.zero;
+        final liveFrac = dur.inMilliseconds == 0
+            ? 0.0
+            : (live.inMilliseconds / dur.inMilliseconds).clamp(0.0, 1.0);
+        final shownFrac = _dragFraction ?? liveFrac;
+        final shownPos = _dragFraction != null
+            ? Duration(milliseconds: (shownFrac * dur.inMilliseconds).round())
+            : live;
+        return Column(children: [
+          SliderTheme(
+            data: SliderTheme.of(context).copyWith(
+              trackHeight: 4,
+              thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 7),
+              overlayShape: const RoundSliderOverlayShape(overlayRadius: 16),
+              trackShape: const RoundedRectSliderTrackShape(),
+              activeTrackColor: ClaiColors.signal,
+              inactiveTrackColor: ClaiColors.surface3,
+              thumbColor: ClaiColors.signal,
+            ),
+            child: Semantics(
+              label: context.l10n.a11ySeek,
+              child: Slider(
+                value: shownFrac,
+                onChangeStart: dur.inMilliseconds == 0
+                    ? null
+                    : (v) => setState(() => _dragFraction = v),
+                onChanged: dur.inMilliseconds == 0
+                    ? null
+                    : (v) => setState(() => _dragFraction = v),
+                onChangeEnd: dur.inMilliseconds == 0
+                    ? null
+                    : (v) {
+                        setState(() => _dragFraction = null);
+                        handler.seek(
+                          Duration(
+                              milliseconds: (v * dur.inMilliseconds).round()),
+                        );
+                      },
+              ),
+            ),
+          ),
+          Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+            Text(
+              formatDuration(shownPos),
+              style: const TextStyle(
+                fontSize: 12,
+                color: ClaiColors.inkSecondary,
+                fontFeatures: [FontFeature.tabularFigures()],
+              ),
+            ),
+            StreamBuilder<PlaybackState>(
+              stream: handler.playbackState.stream,
+              initialData: handler.playbackState.valueOrNull,
+              builder: (context, ps) {
+                final st = ps.data?.processingState;
+                final buffering = st == AudioProcessingState.buffering ||
+                    st == AudioProcessingState.loading ||
+                    // Ronde Niat-Putar: muat dari keadaan jeda tidak
+                    // menaikkan processingState terbitan —
+                    // slot (dan string jaringan C4) harus
+                    // tetap bisa tampil selama mesin
+                    // memperjuangkan muat trek berjalan.
+                    handler.loadInFlight ||
+                    // Ronde Pemulihan:
+                    // niat hidup + pemain diam + suspect segar
+                    // walau sumber terkomit & state terbitan idle.
+                    handler.loadSuspectStalled;
+                // D-25: slot status hanya bicara bila buffering
+                // bertahan >5 dtk (DS 6.9) — bukan kedip seketika.
+                // (Bitrate D-18 dicabut Ronde 8097 — lihat
+                // _StatusSlot.)
+                return _StatusSlot(
+                  buffering: buffering,
+                  bufferingLabel: st == AudioProcessingState.loading
+                      ? context.l10n.commonLoading
+                      : context.l10n.playerBuffering,
+                  // Ronde Bedah Sesi: sesudah
+                  // >5 dtk (gerbang tampil slot ini sendiri)
+                  // DAN handler menyatakan jaringan dicurigai,
+                  // teksnya kalimat jujur soal koneksi.
+                  networkSuspect: handler.networkSuspect,
+                  networkLabel: context.l10n.playerNetworkTrouble,
+                );
+              },
+            ),
+            Text(
+              dur == Duration.zero ? '–' : '-${formatDuration(dur - shownPos)}',
+              style: const TextStyle(
+                fontSize: 12,
+                color: ClaiColors.inkSecondary,
+                fontFeatures: [FontFeature.tabularFigures()],
+              ),
+            ),
+          ]),
+        ]);
+      },
+    );
+  }
 }

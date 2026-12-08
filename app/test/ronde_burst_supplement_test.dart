@@ -40,130 +40,62 @@ void main() {
     return handlerSrc.substring(start, end);
   }
 
-  group('F-01 — reset anggaran coba-ulang saat trek benar-benar berbunyi', () {
+  group('F-01 — anggaran coba-ulang seumur episode (tanpa reset posMs > 0)', () {
     test(
-        '1. F-01 murni: shouldResetRetryBudgetOnSound true hanya bila '
-        'playing && ready && positionMs > 0 && matchesCommittedTrack && !installBusy',
-        () {
-      expect(
-        shouldResetRetryBudgetOnSound(
-          playing: false,
-          ready: true,
-          positionMs: 500,
-          matchesCommittedTrack: true,
-          installBusy: false,
-        ),
-        isFalse,
+        '1. F-01 murni: posMs > 0 pada positionStream tidak mereset anggaran '
+        'coba-ulang; reset hanya terjadi pada niat baru, pindah trek, atau '
+        'selesai wajar', () {
+      expect(handlerSrc, isNot(contains('shouldResetRetryBudgetOnSound')));
+      expect(handlerSrc, isNot(contains('_maybeResetRetryBudgetOnSound')));
+
+      final noteIntent = bodyBetween(
+        'void _notePlayIntent()',
+        'void _resetFailuresOnCommittedKey(',
       );
-      expect(
-        shouldResetRetryBudgetOnSound(
-          playing: true,
-          ready: false,
-          positionMs: 500,
-          matchesCommittedTrack: true,
-          installBusy: false,
-        ),
-        isFalse,
+      expect(noteIntent, contains('_urlAttempts.clear();'));
+      expect(noteIntent, contains('_ladderAdvances.clear();'));
+
+      final close = bodyBetween(
+        'void _closeTrackEvent(Track t,',
+        'Future<void> _maybeRefill(',
       );
-      expect(
-        shouldResetRetryBudgetOnSound(
-          playing: true,
-          ready: true,
-          positionMs: 0,
-          matchesCommittedTrack: true,
-          installBusy: false,
-        ),
-        isFalse,
-      );
-      expect(
-        shouldResetRetryBudgetOnSound(
-          playing: true,
-          ready: true,
-          positionMs: 500,
-          matchesCommittedTrack: false,
-          installBusy: false,
-        ),
-        isFalse,
-      );
-      expect(
-        shouldResetRetryBudgetOnSound(
-          playing: true,
-          ready: true,
-          positionMs: 500,
-          matchesCommittedTrack: true,
-          installBusy: true,
-        ),
-        isFalse,
-      );
-      expect(
-        shouldResetRetryBudgetOnSound(
-          playing: true,
-          ready: true,
-          positionMs: 500,
-          matchesCommittedTrack: true,
-          installBusy: false,
-        ),
-        isTrue,
-      );
+      expect(close, contains('if (completed)'));
+      expect(close, contains('_resetTrackRetryBudget(t);'));
     });
 
     test(
-        '2. F-01 simulasi siklus: trek menghabiskan 2 retry, lalu berbunyi -> '
-        'anggaran dihapus -> galat berikutnya mendapat 2 retry segar; '
-        'trek yang terus gagal tidak pernah reset di tengah episode', () {
+        '2. F-01 simulasi siklus: anggaran tetap terakumulasi walau trek '
+        'berbunyi posMs > 0 lalu gugur pasca-siap sampai habis batas', () {
       final urlAttempts = <String, int>{};
+      final ladderAdvances = <String, int>{};
       const k = 'ytmusic|a';
+      const maxRecoveries = 3;
 
-      // Gagal 1 & 2, kemudian coba-ulang masih gagal sebelum ready.
+      // Putar pertama berbunyi posMs > 0 lalu gugur -> percobaan 1 (tangga sama).
       urlAttempts[k] = (urlAttempts[k] ?? 0) + 1;
+      expect(urlAttempts[k], 1);
+
+      // Percobaan 1 berhasil siap + berbunyi posMs > 0 lalu gugur lagi:
+      // anggaran TIDAK dihapus, sehingga galat berikutnya naik ke anak tangga 2.
       urlAttempts[k] = (urlAttempts[k] ?? 0) + 1;
       expect(urlAttempts[k], 2);
+      ladderAdvances[k] = (ladderAdvances[k] ?? 0) + 1;
 
-      // Anak proxy malas gagal pada fase loading/buffering (ready=false): tidak reset.
-      if (shouldResetRetryBudgetOnSound(
-        playing: true,
-        ready: false,
-        positionMs: 0,
-        matchesCommittedTrack: true,
-        installBusy: false,
-      )) {
-        urlAttempts.remove(k);
-      }
-      expect(urlAttempts[k], 2);
+      // Percobaan 2 berbunyi posMs > 0 lalu gugur -> naik ke anak tangga 3.
+      urlAttempts[k] = (urlAttempts[k] ?? 0) + 1;
+      expect(urlAttempts[k], 3);
+      ladderAdvances[k] = (ladderAdvances[k] ?? 0) + 1;
 
-      // Percobaan ke-3 tanpa berbunyi melampaui batas <= 2.
-      final attempt3 = (urlAttempts[k] ?? 0) + 1;
-      expect(attempt3 <= 2, isFalse);
-
-      // Sekarang trek berhasil ready + playing + positionMs > 0 -> reset!
-      if (shouldResetRetryBudgetOnSound(
-        playing: true,
-        ready: true,
-        positionMs: 1200,
-        matchesCommittedTrack: true,
-        installBusy: false,
-      )) {
-        urlAttempts.remove(k);
-      }
-      expect(urlAttempts.containsKey(k), isFalse);
-
-      // Galat baru sesudah berbunyi dimulai lagi dari 1 (<= 2).
-      final freshAttempt = (urlAttempts[k] ?? 0) + 1;
-      urlAttempts[k] = freshAttempt;
-      expect(freshAttempt, 1);
+      // Galat ke-4 melampaui batas episode -> jatuh ke penghitungan kegagalan.
+      final nextAttempt = (urlAttempts[k] ?? 0) + 1;
+      expect(nextAttempt <= maxRecoveries, isFalse);
+      expect((ladderAdvances[k] ?? 0) < LoadLadder.rungCount - 1, isFalse);
     });
 
     test(
-        '3. F-01 kontrak sumber: konfirmasi bunyi dan keempat transisi trek '
-        'menghapus entri _urlAttempts; _resetFailuresOnCommittedKey tidak '
-        'menghapus _urlAttempts tanpa syarat', () {
-      final helper = bodyBetween(
-        'void _maybeResetRetryBudgetOnSound(',
-        'void _attributeDuration(',
-      );
-      expect(helper, contains('shouldResetRetryBudgetOnSound('));
-      expect(helper, contains('_urlAttempts.remove(k);'));
-
+        '3. F-01 kontrak sumber: keempat transisi trek menghapus entri '
+        '_urlAttempts; _resetFailuresOnCommittedKey tidak menghapus '
+        '_urlAttempts tanpa syarat', () {
       final onIdx = bodyBetween(
         'void _onIndexChanged(int sourceIndex) {',
         'void _syncEngineToCore(int fullIndex',
@@ -185,7 +117,7 @@ void main() {
 
       final resetCommitted = bodyBetween(
         'void _resetFailuresOnCommittedKey(String key)',
-        'final Map<String, int> _urlAttempts',
+        'static const int _maxSameTrackRecoveries',
       );
       expect(resetCommitted, isNot(contains('_urlAttempts.remove')));
     });

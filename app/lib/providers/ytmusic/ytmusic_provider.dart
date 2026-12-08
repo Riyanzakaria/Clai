@@ -103,7 +103,8 @@ Future<T> _withRetry<T>(Future<T> Function() op) async {
   }
 }
 
-class YtMusicProvider implements MusicProvider, FreshResolution {
+class YtMusicProvider
+    implements MusicProvider, FreshResolution, MuxedCacheInvalidator {
   final AppDb db;
   final Dio _dio = Dio(BaseOptions(
     connectTimeout: const Duration(seconds: 5),
@@ -136,8 +137,12 @@ class YtMusicProvider implements MusicProvider, FreshResolution {
     directService.markFetchRejected(key);
     // BEDAH §b-8: URL yang ditolak edge tidak boleh dilayani lagi dari
     // slot DB oleh rantai warisan — bersihkan cache DB trek ini juga.
+    _muxedCache.remove(key);
     unawaited(db.clearStreamCacheFor(key));
   }
+
+  @override
+  void clearMuxedCacheFor(TrackKey key) => _muxedCache.remove(key);
 
   /// Pemanasan malas sesi DIRECT sesudah putar pertama (tak memblokir).
   void prewarmDirect(Track track) {
@@ -1874,7 +1879,7 @@ class YtMusicProvider implements MusicProvider, FreshResolution {
           'racyCheckOk': true, 'contentCheckOk': true,
         };
         final res = await _post('player', client, body);
-        final s = pickMuxedFallbackFormat(res);
+        final s = pickMuxedFallbackFormat(res, userAgent: client.userAgent);
         if (s != null) {
           _muxedCache[track.key] = s;
           await db.cacheStreamFormat(track.key, s);
