@@ -87,23 +87,40 @@ class ResolvingAudioSource extends StreamAudioSource {
       'com.google.android.youtube/20.10.38 (Linux; U; Android 14; in_ID; Pixel 8) gzip';
 
   StreamInfo? _primary;
+  Future<StreamInfo>? _primaryInFlight;
   StreamInfo? _fallback;
+  Future<StreamInfo?>? _fallbackFuture;
   bool _onFallback = false;
+  bool _hasServedPrimaryBytes = false;
+  bool _primaryRejectionReported = false;
   int? _knownTotal;
-  String? _activeUa;
+
+  /// Pengambil opsional berend inklusif opsional (`null` = rentang terbuka / GET penuh).
+  final OpenRangeFetcher? openFetcher;
+  final bool _hasCustomFetcher;
 
   /// Apakah sumber ini sudah beralih ke cadangan muxed (untuk laporan diagnostik).
   bool get fallbackActive => _onFallback;
 
-  ResolvingAudioSource(this.track, this.resolve,
-      {super.tag, this.resolveFallback, RangeFetcher? fetcher, this.onPrimaryRejected, this.onServingFormat}) {
+  /// Apakah sumber ini sudah pernah menyajikan byte dari aliran utama.
+  bool get hasServedPrimaryBytes => _hasServedPrimaryBytes;
+
+  ResolvingAudioSource(
+    this.track,
+    this.resolve, {
+    super.tag,
+    this.resolveFallback,
+    RangeFetcher? fetcher,
+    this.openFetcher,
+    this.onPrimaryRejected,
+    this.onServingFormat,
+  }) : _hasCustomFetcher = fetcher != null {
     this.fetcher = fetcher ?? _defaultFetch;
   }
 
   Future<FetchedBytes> _defaultFetch(Uri uri,
           {required int start, required int endInclusive}) =>
-      fetchHttpRange(uri,
-          start: start, endInclusive: endInclusive, userAgent: _activeUa);
+      fetchHttpRange(uri, start: start, endInclusive: endInclusive);
 
   /// Satu HttpClient bersama: pooling koneksi ke googlevideo antar permintaan range.
   static final HttpClient _client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
@@ -111,12 +128,19 @@ class ResolvingAudioSource extends StreamAudioSource {
   /// Pengambil byte bawaan (dart:io — tumpukan yang sama di perangkat & uji desktop).
   /// [userAgent] = pasangan UA–URL info yang sedang diambil (jalur
   /// DIRECT-1 membawa UA penerbitnya); null = UA bawaan keluarga ANDROID.
+  /// Bila [endInclusive] null: [start] == 0 mengirim GET penuh tanpa Range,
+  /// [start] > 0 mengirim Range terbuka (`bytes=<start>-`) untuk jalur muxed.
   static Future<FetchedBytes> fetchHttpRange(Uri uri,
-      {required int start, required int endInclusive, String? userAgent}) async {
+      {required int start, int? endInclusive, String? userAgent}) async {
     final req = await _client.getUrl(uri);
     req.headers.set(HttpHeaders.userAgentHeader, userAgent ?? playerUserAgent);
-    // Range SELALU terbatas (inklusif di kedua ujung, per semantik header HTTP).
-    req.headers.set(HttpHeaders.rangeHeader, 'bytes=$start-$endInclusive');
+    if (endInclusive != null) {
+      // Range terbatas (inklusif di kedua ujung, per semantik header HTTP).
+      req.headers.set(HttpHeaders.rangeHeader, 'bytes=$start-$endInclusive');
+    } else if (start > 0) {
+      // Range terbuka untuk aliran progresif setelah fallback muxed.
+      req.headers.set(HttpHeaders.rangeHeader, 'bytes=$start-');
+    }
     final res = await req.close().timeout(const Duration(seconds: 20));
     return FetchedBytes(
       statusCode: res.statusCode,
@@ -127,39 +151,78 @@ class ResolvingAudioSource extends StreamAudioSource {
     );
   }
 
+  static bool _isSuccessStatus(int statusCode) =>
+      statusCode == HttpStatus.ok || statusCode == HttpStatus.partialContent;
+
   @override
   // ignore: experimental_member_use
   Future<StreamAudioResponse> request([int? start, int? end]) async {
     final rangeRequested = start != null || end != null;
     final reqStart = start ?? 0;
-    var info = _onFallback
-        ? (_fallback ??= await resolveFallback?.call() ?? await _primaryInfo())
-        : await _primaryInfo();
 
-    _activeUa = info.userAgent;
-    var attempt = _onFallback
-        ? await _fetchBounded(info, reqStart, end)
-        : await _fetchPrimaryWithRetry(info, reqStart, end);
-    if (!_onFallback && _fallback == null && attempt.statusCode != HttpStatus.ok &&
-        attempt.statusCode != HttpStatus.partialContent) {
-      // Permintaan gagal sebelum byte disajikan: coba cadangan muxed SEKALI untuk
-      // seluruh umur sumber ini (keputusan lengket — lihat cacat 4 di kepala berkas).
-      final fb = await resolveFallback?.call();
-      if (fb != null) {
-        onPrimaryRejected?.call();
-        unawaited(attempt.body.drain<void>().catchError((_) {})); // bebaskan koneksi gagal
-        _fallback = fb;
-        _onFallback = true;
-        info = fb;
-        _knownTotal = null;
-        _activeUa = info.userAgent;
-        attempt = await _fetchBounded(info, reqStart, end);
+    late StreamInfo info;
+    late FetchedBytes attempt;
+
+    if (_onFallback) {
+      info = _fallback!;
+      attempt = await _fetchFallback(info, reqStart, end);
+    } else {
+      info = await _primaryInfo();
+      if (_onFallback) {
+        info = _fallback!;
+        attempt = await _fetchFallback(info, reqStart, end);
+      } else {
+        attempt = await _fetchPrimaryWithRetry(info, reqStart, end);
+        if (_onFallback && _fallback != null) {
+          // Permintaan serentak lain sudah memicu fallback sebelum byte utama
+          // disajikan; buang hasil utama agar kedua berkas tak bercampur.
+          unawaited(attempt.body.drain<void>().catchError((_) {}));
+          info = _fallback!;
+          attempt = await _fetchFallback(info, reqStart, end);
+        } else if (!_isSuccessStatus(attempt.statusCode)) {
+          unawaited(attempt.body.drain<void>().catchError((_) {}));
+          // Invarian byte-0: peralihan ke cadangan muxed hanya sah pada byte 0
+          // sebelum SATU byte pun dari aliran utama disajikan. Penolakan di
+          // reqStart > 0 atau sesudah byte utama mengalir tidak boleh menyambung
+          // berkas cadangan ke aliran utama.
+          final canFallback = reqStart == 0 &&
+              !_hasServedPrimaryBytes &&
+              resolveFallback != null;
+          if (!canFallback) {
+            throw Exception(
+              'aliran "${track.title}" ditolak pada rentang tengah '
+              '(HTTP ${attempt.statusCode}, start=$reqStart)',
+            );
+          }
+          final fb = await _resolveFallbackOnce();
+          if (fb == null) {
+            if (_hasServedPrimaryBytes) {
+              throw Exception(
+                'aliran "${track.title}" ditolak setelah byte utama disajikan '
+                '(HTTP ${attempt.statusCode}, start=$reqStart)',
+              );
+            }
+            throw Exception(
+              'aliran "${track.title}" ditolak sumber (HTTP ${attempt.statusCode})',
+            );
+          }
+          info = fb;
+          attempt = await _fetchFallback(info, reqStart, end);
+        }
       }
     }
-    if (attempt.statusCode != HttpStatus.ok && attempt.statusCode != HttpStatus.partialContent) {
+
+    if (!_isSuccessStatus(attempt.statusCode)) {
       unawaited(attempt.body.drain<void>().catchError((_) {}));
-      throw Exception('aliran "${track.title}" ditolak sumber (HTTP ${attempt.statusCode})');
+      throw Exception(
+        'aliran "${track.title}" ditolak sumber (HTTP ${attempt.statusCode})',
+      );
     }
+
+    if (!_onFallback) {
+      _hasServedPrimaryBytes = true;
+    }
+
     // Ronde 8097: ambilan berhasil — [info] kini adalah format yang
     // benar-benar menyajikan byte (utama, atau cadangan sesudah
     // peralihan di atas). Laporkan ke penanda kualitas hanya saat
@@ -192,11 +255,79 @@ class ResolvingAudioSource extends StreamAudioSource {
     );
   }
 
-  Future<StreamInfo> _primaryInfo() async => _primary ??= await resolve();
+  Future<StreamInfo> _primaryInfo() {
+    final existing = _primary;
+    if (existing != null) return Future.value(existing);
+    return _primaryInFlight ??= () async {
+      try {
+        final info = await resolve();
+        _primary = info;
+        return info;
+      } finally {
+        _primaryInFlight = null;
+      }
+    }();
+  }
+
+  Future<StreamInfo?> _resolveFallbackOnce() {
+    if (_hasServedPrimaryBytes) return Future.value(null);
+    return _fallbackFuture ??= () async {
+      if (_hasServedPrimaryBytes) return null;
+      final fb = await resolveFallback?.call();
+      if (fb == null || _hasServedPrimaryBytes) return null;
+      _fallback = fb;
+      _onFallback = true;
+      _knownTotal = null;
+      if (!_primaryRejectionReported) {
+        _primaryRejectionReported = true;
+        onPrimaryRejected?.call();
+      }
+      return fb;
+    }();
+  }
 
   Future<FetchedBytes> _fetchBounded(StreamInfo info, int reqStart, int? end) {
     final w = fetchWindow(reqStart, end, knownTotal: _knownTotal);
-    return fetcher(Uri.parse(info.url), start: w.start, endInclusive: w.endInclusive);
+    final uri = Uri.parse(info.url);
+    if (!_hasCustomFetcher && openFetcher == null) {
+      return fetchHttpRange(
+        uri,
+        start: w.start,
+        endInclusive: w.endInclusive,
+        userAgent: info.userAgent,
+      );
+    }
+    return fetcher(uri, start: w.start, endInclusive: w.endInclusive);
+  }
+
+  Future<FetchedBytes> _fetchFallback(StreamInfo info, int reqStart, int? end) {
+    final uri = Uri.parse(info.url);
+    int? boundedEnd() {
+      if (end == null) return null;
+      final cap = _knownTotal != null ? math.min(end, _knownTotal!) : end;
+      return math.max(reqStart, cap - 1);
+    }
+
+    final open = openFetcher;
+    if (open != null) {
+      return open(uri, start: reqStart, endInclusive: boundedEnd());
+    }
+    if (!_hasCustomFetcher) {
+      // Cadangan muxed: permintaan terbuka (end == null) tidak dipotong ke
+      // jendela 1 MiB; permintaan terbatas tetap dibatasi.
+      return fetchHttpRange(
+        uri,
+        start: reqStart,
+        endInclusive: boundedEnd(),
+        userAgent: info.userAgent,
+      );
+    }
+    final endInclusive = end != null
+        ? boundedEnd()!
+        : (_knownTotal != null
+            ? math.max(reqStart, _knownTotal! - 1)
+            : fetchWindow(reqStart, end, knownTotal: _knownTotal).endInclusive);
+    return fetcher(uri, start: reqStart, endInclusive: endInclusive);
   }
 
   /// Ambil jendela dari URL UTAMA dengan coba-ulang sebelum vonis:
@@ -238,6 +369,9 @@ class FetchedBytes {
 
 typedef RangeFetcher = Future<FetchedBytes> Function(Uri uri,
     {required int start, required int endInclusive});
+
+typedef OpenRangeFetcher = Future<FetchedBytes> Function(Uri uri,
+    {required int start, required int? endInclusive});
 
 /// Jendela ambil upstream untuk satu request(): selalu terbatas, ditambatkan ke
 /// total yang sudah diketahui bila ada. [end] mengikuti kontrak just_audio (eksklusif).

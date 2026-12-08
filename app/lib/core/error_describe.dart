@@ -41,18 +41,74 @@ String? exoErrorCodeName(int code) => switch (code) {
       2006 => 'ERROR_CODE_IO_NO_PERMISSION',
       2007 => 'ERROR_CODE_IO_CLEARTEXT_NOT_PERMITTED',
       2008 => 'ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE',
-      3001 => 'ERROR_CODE_DECODER_INIT_FAILED',
-      3002 => 'ERROR_CODE_DECODER_QUERY_FAILED',
-      3003 => 'ERROR_CODE_DECODING_FAILED',
-      3004 => 'ERROR_CODE_DECODING_FORMAT_UNSUPPORTED',
-      3005 => 'ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES',
-      4001 => 'ERROR_CODE_DRM_UNSPECIFIED',
-      4003 => 'ERROR_CODE_DRM_LICENSE_EXPIRED',
+      3001 => 'ERROR_CODE_PARSING_CONTAINER_MALFORMED',
+      3002 => 'ERROR_CODE_PARSING_MANIFEST_MALFORMED',
+      3003 => 'ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED',
+      3004 => 'ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED',
+      4001 => 'ERROR_CODE_DECODER_INIT_FAILED',
+      4002 => 'ERROR_CODE_DECODER_QUERY_FAILED',
+      4003 => 'ERROR_CODE_DECODING_FAILED',
+      4004 => 'ERROR_CODE_DECODING_FORMAT_UNSUPPORTED',
+      4005 => 'ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES',
+      4006 => 'ERROR_CODE_DECODING_RESOURCES_RECLAIMED',
       5001 => 'ERROR_CODE_AUDIO_TRACK_INIT_FAILED',
       5002 => 'ERROR_CODE_AUDIO_TRACK_WRITE_FAILED',
-      6000 => 'ERROR_CODE_DRM_SYSTEM_ERROR',
+      6000 => 'ERROR_CODE_DRM_UNSPECIFIED',
+      6001 => 'ERROR_CODE_DRM_SCHEME_UNSUPPORTED',
+      6002 => 'ERROR_CODE_DRM_PROVISIONING_FAILED',
+      6003 => 'ERROR_CODE_DRM_CONTENT_ERROR',
+      6004 => 'ERROR_CODE_DRM_LICENSE_ACQUISITION_FAILED',
+      6005 => 'ERROR_CODE_DRM_DISALLOWED_OPERATION',
+      6006 => 'ERROR_CODE_DRM_SYSTEM_ERROR',
+      6007 => 'ERROR_CODE_DRM_DEVICE_REVOKED',
+      6008 => 'ERROR_CODE_DRM_LICENSE_EXPIRED',
       _ => null,
     };
+
+final _media3CodePattern = RegExp(r'media3=(\d+)');
+
+/// Ekstrak kode galat Media3 dari [e] (mis. `media3=3003` di segmen natif
+/// [PlayerException], atau `e.code` sendiri bila sudah >= 1000). Null bila tak ada.
+int? extractMedia3ErrorCode(Object e) {
+  if (e is PlayerException) {
+    final msg = e.message;
+    if (msg != null) {
+      final m = _media3CodePattern.firstMatch(msg);
+      if (m != null) return int.tryParse(m.group(1)!);
+    }
+    if (e.code >= 1000) return e.code;
+  }
+  return null;
+}
+
+/// Apakah [e] termasuk kelas galat kegagalan rentang-tengah / seek pasca-komit
+/// pada trek yang sudah berbunyi: gagal urai kontainer/manifes (Media3
+/// 3001..3004), posisi baca keluar jangkauan (2008), penolakan rentang tengah
+/// dari proxy lokal (2004 HTTP 500 dari [ResolvingAudioSource]), atau pesan urai
+/// kontainer ExoPlayer (`contentIsMalformed=true`, `ParserException`, dll.).
+bool isMidStreamRecoverableError(Object e) {
+  final code = extractMedia3ErrorCode(e);
+  if (code != null) {
+    if (code >= 3001 && code <= 3004) return true;
+    if (code == 2008) return true;
+    if (code == 2004) {
+      final msg = e is PlayerException ? (e.message ?? '') : e.toString();
+      if (msg.contains('HTTP 500') ||
+          msg.contains('Response code: 500') ||
+          msg.contains('status=500')) {
+        return true;
+      }
+    }
+  }
+  final s = e is PlayerException ? (e.message ?? '') : e.toString();
+  return s.contains('ERROR_CODE_PARSING_CONTAINER') ||
+      s.contains('ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE') ||
+      s.contains('contentIsMalformed=true') ||
+      s.contains('ParserException') ||
+      s.contains('UnrecognizedInputFormatException') ||
+      s.contains('ditolak pada rentang tengah') ||
+      s.contains('ditolak setelah byte utama disajikan');
+}
 
 /// Segmen sebab NATIF dari pesan PlayerException (Ronde 8098).
 ///

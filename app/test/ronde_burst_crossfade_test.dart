@@ -500,10 +500,12 @@ void main() {
       );
       expect(xf, contains('final effectiveHonorDoor = honorDoor && gen == null;'));
       expect(xf, contains('stillWanted: () => !superseded(),'));
-      expect(
-        xf.indexOf('_playerOwners[player] ='),
-        lessThan(xf.indexOf('await player.setAudioSource(')),
-      );
+      final ownerIdx = xf.indexOf('_playerOwners[player] =');
+      final loadWrapperIdx = xf.indexOf('await _runPlayerLoad(');
+      final setSourceIdx = xf.indexOf('player.setAudioSource(');
+      expect(ownerIdx, greaterThanOrEqualTo(0));
+      expect(loadWrapperIdx, greaterThan(ownerIdx));
+      expect(setSourceIdx, greaterThan(loadWrapperIdx));
       final failedIdx = xf.indexOf('onRungFailed:');
       final guardIdx = xf.indexOf('shouldSkipRungFailureCap(', failedIdx);
       final capIdx = xf.indexOf('_noteNetworkCap();', failedIdx);

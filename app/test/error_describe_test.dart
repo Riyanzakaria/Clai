@@ -49,7 +49,61 @@ void main() {
       expect(exoErrorCodeName(1), contains('TYPE_RENDERER'));
       expect(exoErrorCodeName(2004), 'ERROR_CODE_IO_BAD_HTTP_STATUS');
       expect(exoErrorCodeName(2001), 'ERROR_CODE_IO_NETWORK_CONNECTION_FAILED');
+      expect(exoErrorCodeName(3001), 'ERROR_CODE_PARSING_CONTAINER_MALFORMED');
+      expect(exoErrorCodeName(3003), 'ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED');
+      expect(exoErrorCodeName(4001), 'ERROR_CODE_DECODER_INIT_FAILED');
+      expect(exoErrorCodeName(4003), 'ERROR_CODE_DECODING_FAILED');
+      expect(exoErrorCodeName(6000), 'ERROR_CODE_DRM_UNSPECIFIED');
+      expect(exoErrorCodeName(6008), 'ERROR_CODE_DRM_LICENSE_EXPIRED');
       expect(exoErrorCodeName(424242), isNull);
+    });
+
+    test('extractMedia3ErrorCode & isMidStreamRecoverableError mengenali galat rentang tengah', () {
+      final parse3003 = PlayerException(
+        0,
+        'Source error | natif: media3=3003 (ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED), sebab=v61',
+        0,
+      );
+      expect(extractMedia3ErrorCode(parse3003), 3003);
+      expect(isMidStreamRecoverableError(parse3003), isTrue);
+
+      final malformedStream = PlayerException(
+        0,
+        'Source error | natif: sebab=...1884003 {contentIsMalformed=true, dataType=1}',
+        0,
+      );
+      expect(isMidStreamRecoverableError(malformedStream), isTrue);
+
+      final range2008 = PlayerException(
+        0,
+        'Source error | natif: media3=2008 (ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)',
+        0,
+      );
+      expect(extractMedia3ErrorCode(range2008), 2008);
+      expect(isMidStreamRecoverableError(range2008), isTrue);
+
+      final proxy500 = PlayerException(
+        0,
+        'Source error | natif: media3=2004 (ERROR_CODE_IO_BAD_HTTP_STATUS), sebab=InvalidResponseCodeException(Response code: 500)',
+        0,
+      );
+      expect(extractMedia3ErrorCode(proxy500), 2004);
+      expect(isMidStreamRecoverableError(proxy500), isTrue);
+
+      final remote403 = PlayerException(
+        0,
+        'Source error | natif: media3=2004 (ERROR_CODE_IO_BAD_HTTP_STATUS), sebab=Response code: 403',
+        0,
+      );
+      expect(isMidStreamRecoverableError(remote403), isFalse);
+
+      final decoder4003 = PlayerException(
+        1,
+        'Renderer error | natif: media3=4003 (ERROR_CODE_DECODING_FAILED)',
+        0,
+      );
+      expect(extractMedia3ErrorCode(decoder4003), 4003);
+      expect(isMidStreamRecoverableError(decoder4003), isFalse);
     });
 
     test('describeError PlayerException kini memuat nama kodenya', () {

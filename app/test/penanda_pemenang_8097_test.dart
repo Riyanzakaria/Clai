@@ -417,33 +417,115 @@ void main() {
     });
 
     test(
-        'sajian berganti di tengah umur sumber (utama → cadangan pada '
-        'permintaan berikutnya) → dilaporkan ulang', () async {
+        'penolakan di rentang tengah (reqStart > 0 setelah byte utama mengalir) '
+        'melempar galat bersih, TIDAK menyambung 0xBB & TIDAK ubah format sajian',
+        () async {
       final served = <StreamInfo>[];
-      var adaptifHits = 0;
+      var fallbackCalls = 0;
+      var primaryRejectedCalls = 0;
+      final servedOffsets = <(int start, int fillByte)>[];
       final src = ResolvingAudioSource(
         track,
         () async => opusInfo(),
-        resolveFallback: () async => muxedInfo(),
+        resolveFallback: () async {
+          fallbackCalls++;
+          return muxedInfo();
+        },
+        onPrimaryRejected: () => primaryRejectedCalls++,
         onServingFormat: served.add,
         fetcher: (uri, {required start, required endInclusive}) async {
           if (uri.path.contains('adaptif')) {
-            adaptifHits++;
-            if (adaptifHits > 1) {
+            if (start == 0) {
+              final len = endInclusive - start + 1;
+              servedOffsets.add((start, 0xAA));
               return FetchedBytes(
-                  statusCode: 403,
-                  contentLength: 0,
-                  body: const Stream.empty());
+                statusCode: 206,
+                contentLength: len,
+                contentRange: 'bytes $start-$endInclusive/5000000',
+                body: Stream.value(List.filled(len, 0xAA)),
+              );
             }
+            return FetchedBytes(
+              statusCode: 403,
+              contentLength: 0,
+              body: const Stream.empty(),
+            );
           }
-          return ok('x', start, endInclusive);
+          final len = endInclusive - start + 1;
+          servedOffsets.add((start, 0xBB));
+          return FetchedBytes(
+            statusCode: 206,
+            contentLength: len,
+            contentRange: 'bytes $start-$endInclusive/5000000',
+            body: Stream.value(List.filled(len, 0xBB)),
+          );
         },
       )..retryDelays = [Duration.zero, Duration.zero];
-      await src.request(0, null);
+
+      final r0 = await src.request(0, null);
+      final b0 = await r0.stream.expand((c) => c).toList();
+      expect(b0.first, 0xAA);
+      expect(src.hasServedPrimaryBytes, isTrue);
       expect(served.map((i) => i.itag), [251]);
-      await src.request(ResolvingAudioSource.maxChunkBytes, null);
+
+      await expectLater(
+        src.request(ResolvingAudioSource.maxChunkBytes, null),
+        throwsA(isA<Exception>()),
+      );
+      expect(src.fallbackActive, isFalse);
+      expect(fallbackCalls, 0);
+      expect(primaryRejectedCalls, 0);
+      expect(served.map((i) => i.itag), [251]);
+      expect(servedOffsets.where((e) => e.$2 == 0xBB), isEmpty);
+    });
+
+    test(
+        'permintaan pertama serentak saat utama ditolak → resolveFallback & '
+        'onPrimaryRejected masing-masing terpanggil SATU kali', () async {
+      final served = <StreamInfo>[];
+      var fallbackCalls = 0;
+      var primaryRejectedCalls = 0;
+      final src = ResolvingAudioSource(
+        track,
+        () async => opusInfo(),
+        resolveFallback: () async {
+          fallbackCalls++;
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+          return muxedInfo();
+        },
+        onPrimaryRejected: () => primaryRejectedCalls++,
+        onServingFormat: served.add,
+        fetcher: (uri, {required start, required endInclusive}) async {
+          if (uri.path.contains('adaptif')) {
+            return FetchedBytes(
+              statusCode: 403,
+              contentLength: 0,
+              body: const Stream.empty(),
+            );
+          }
+          final len = endInclusive - start + 1;
+          return FetchedBytes(
+            statusCode: 206,
+            contentLength: len,
+            contentRange: 'bytes $start-$endInclusive/5000000',
+            body: Stream.value(List.filled(len, 0xBB)),
+          );
+        },
+      )..retryDelays = [Duration.zero, Duration.zero];
+
+      final results = await Future.wait([
+        src.request(0, 1024),
+        src.request(0, null),
+      ]);
       expect(src.fallbackActive, isTrue);
-      expect(served.map((i) => i.itag), [251, 18]);
+      expect(src.hasServedPrimaryBytes, isFalse);
+      expect(fallbackCalls, 1);
+      expect(primaryRejectedCalls, 1);
+      expect(served.map((i) => i.itag), [18]);
+      final bytes0 = await results[0].stream.expand((c) => c).toList();
+      final bytes1 = await results[1].stream.expand((c) => c).toList();
+      expect(bytes0.first, 0xBB);
+      expect(bytes1.first, 0xBB);
     });
 
     test('semua ditolak → tidak ada laporan sajian', () async {

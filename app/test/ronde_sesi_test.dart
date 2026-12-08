@@ -424,6 +424,10 @@ void main() {
           const Duration(seconds: 7));
       expect(c.pinnedPositionMs, 1200);
       expect(c.pinnedBufferedMs, 3400);
+
+      c.repin(positionMs: 0, bufferedPositionMs: 500);
+      expect(c.pinnedPositionMs, 0);
+      expect(c.pinnedBufferedMs, 500);
     });
 
     test('2. AttemptClock murni: start kunci sama = event saja; '
@@ -468,6 +472,10 @@ void main() {
       expect(c.isActive, isFalse);
       expect(c.lastEventAt, isNull);
       expect(c.silence(t0.add(const Duration(seconds: 15))), isNull);
+
+      c.repin(positionMs: 250, bufferedPositionMs: 400);
+      expect(c.pinnedPositionMs, 0);
+      expect(c.pinnedBufferedMs, 0);
     });
 
     test('4. Kontrak sumber jam: class AttemptClock + tepat 3 '

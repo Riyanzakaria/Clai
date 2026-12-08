@@ -43,7 +43,27 @@ import 'package:clai/providers/music_provider.dart';
 import 'package:clai/player/similarity.dart';
 import 'package:clai/services/observability.dart';
 
-enum BenchMode { ok, hang, fail, slow }
+enum BenchMode {
+  ok,
+  hang,
+  fail,
+  slow,
+  proxyFallbackPostReadyFail,
+  adaptiveSeek403,
+}
+
+class PostReadyFailureSpec {
+  final Duration failAfter;
+  final int? errorCode;
+  final String? errorMessage;
+  final bool once;
+  const PostReadyFailureSpec({
+    this.failAfter = const Duration(milliseconds: 1200),
+    this.errorCode = 1001,
+    this.errorMessage = 'gagal pasca-siap',
+    this.once = false,
+  });
+}
 
 Track bt(String id, {int secs = 4}) => Track(
       key: TrackKey('ytmusic', id),
@@ -63,12 +83,23 @@ class BenchProvider implements MusicProvider {
   final Map<String, BenchMode> modes = {};
   final Map<String, Duration> slowDelays = {};
   final List<String> resolveCalls = [];
+  BenchMode? Function(Track track, {required bool isMuxed})? modeOverride;
 
   BenchMode modeOf(Track t) => modes[t.id] ?? BenchMode.ok;
 
-  StreamInfo _info(Track t) => StreamInfo(
-        url: 'http://127.0.0.1:$mediaPort/media/${t.id}',
+  StreamInfo _info(
+    Track t, {
+    String kind = 'media',
+    int? itag,
+    String? codec,
+    int? bitrate,
+  }) =>
+      StreamInfo(
+        url: 'http://127.0.0.1:$mediaPort/$kind/${t.id}',
         mimeType: 'audio/mp4',
+        itag: itag,
+        codec: codec,
+        bitrate: bitrate,
         expiresAt: DateTime.now().add(const Duration(hours: 1)),
       );
 
@@ -101,7 +132,7 @@ class BenchProvider implements MusicProvider {
   Future<StreamInfo> resolveStream(Track track, StreamQuality quality,
       {bool Function()? stillWanted}) {
     resolveCalls.add(track.id);
-    switch (modeOf(track)) {
+    switch (modeOverride?.call(track, isMuxed: false) ?? modeOf(track)) {
       case BenchMode.hang:
         return Completer<StreamInfo>().future;
       case BenchMode.fail:
@@ -111,6 +142,19 @@ class BenchProvider implements MusicProvider {
           slowDelays[track.id] ?? const Duration(seconds: 12),
           () => _info(track),
         );
+      case BenchMode.proxyFallbackPostReadyFail:
+      case BenchMode.adaptiveSeek403:
+        return Future.value(
+          _info(
+            track,
+            kind: modeOf(track) == BenchMode.adaptiveSeek403
+                ? 'adaptive-seek-403'
+                : 'adaptive',
+            itag: 251,
+            codec: 'opus',
+            bitrate: 128000,
+          ),
+        );
       case BenchMode.ok:
         return Future.value(_info(track));
     }
@@ -118,7 +162,7 @@ class BenchProvider implements MusicProvider {
 
   @override
   Future<StreamInfo?> resolveMuxedFallback(Track track) {
-    switch (modeOf(track)) {
+    switch (modeOverride?.call(track, isMuxed: true) ?? modeOf(track)) {
       case BenchMode.hang:
         return Completer<StreamInfo?>().future;
       case BenchMode.fail:
@@ -127,6 +171,17 @@ class BenchProvider implements MusicProvider {
         return Future.delayed(
           slowDelays[track.id] ?? const Duration(seconds: 12),
           () => _info(track),
+        );
+      case BenchMode.proxyFallbackPostReadyFail:
+      case BenchMode.adaptiveSeek403:
+        return Future.value(
+          _info(
+            track,
+            kind: 'muxed',
+            itag: 18,
+            codec: 'mp4a.40.2',
+            bitrate: 96000,
+          ),
         );
       case BenchMode.ok:
         return Future.value(_info(track));
@@ -151,34 +206,58 @@ class _MediaServer {
   _MediaServer(this.port);
   final int port;
   static const int totalBytes = 256 * 1024;
+  static const int largeMuxedBytes = 1400 * 1024;
   HttpServer? _server;
+  int adaptiveSeek403Rejects = 0;
+  int muxedServes = 0;
 
   Future<void> start() async {
     _server = await HttpServer.bind(InternetAddress.loopbackIPv4, port);
     _server!.listen((req) async {
       try {
+        final path = req.uri.path;
+        if (path.startsWith('/adaptive/')) {
+          req.response.statusCode = HttpStatus.forbidden;
+          req.response.contentLength = 0;
+          await req.response.close();
+          return;
+        }
+        final isAdaptiveSeek403 = path.startsWith('/adaptive-seek-403/');
+        final isMuxed = path.startsWith('/muxed/');
+        final fileTotal = isMuxed ? largeMuxedBytes : totalBytes;
+        final fillByte = isAdaptiveSeek403 ? 0xAA : (isMuxed ? 0xBB : 0x00);
         final range = req.headers.value(HttpHeaders.rangeHeader);
         var start = 0;
-        var end = totalBytes - 1;
+        var end = fileTotal - 1;
         if (range != null) {
           final m = RegExp(r'bytes=(\d+)-(\d*)').firstMatch(range);
           if (m != null) {
             start = int.parse(m.group(1)!);
             if (m.group(2)!.isNotEmpty) end = int.parse(m.group(2)!);
-            if (end >= totalBytes) end = totalBytes - 1;
-            if (start >= totalBytes) start = totalBytes - 1;
+            if (end >= fileTotal) end = fileTotal - 1;
+            if (start >= fileTotal) start = fileTotal - 1;
           }
         }
+        if (isAdaptiveSeek403 && start > 0) {
+          adaptiveSeek403Rejects++;
+          req.response.statusCode = HttpStatus.forbidden;
+          req.response.contentLength = 0;
+          await req.response.close();
+          return;
+        }
+        if (isMuxed) muxedServes++;
         final len = end - start + 1;
         req.response.statusCode =
             range != null ? HttpStatus.partialContent : HttpStatus.ok;
         if (range != null) {
           req.response.headers.set(
-              HttpHeaders.contentRangeHeader, 'bytes $start-$end/$totalBytes');
+              HttpHeaders.contentRangeHeader, 'bytes $start-$end/$fileTotal');
         }
         req.response.headers.set(HttpHeaders.contentTypeHeader, 'audio/mp4');
         req.response.contentLength = len;
-        req.response.add(Uint8List(len));
+        final payload = Uint8List(len);
+        if (fillByte != 0) payload.fillRange(0, len, fillByte);
+        req.response.add(payload);
         await req.response.close();
       } catch (_) {
         try {
@@ -197,31 +276,80 @@ class FakePlatform extends JustAudioPlatform {
   FakePlatform(this.mediaPort);
   final int mediaPort;
   final List<FakePlayer> instances = [];
+  final Map<String, PostReadyFailureSpec> postReadyFailures = {};
+  final Map<String, Duration> proxyWindowReopenAt = {};
+  bool holdPlayFuture = false;
+  bool reopenProxyOnSeek = false;
+  bool staleUpdatePositionOnError = false;
+  int detectedMixedByteContainers = 0;
 
   @override
   Future<AudioPlayerPlatform> init(InitRequest request) async {
-    final p = FakePlayer(request.id, mediaPort);
+    final p = FakePlayer(
+      request.id,
+      mediaPort,
+      postReadyFailures: postReadyFailures,
+      proxyWindowReopenAt: proxyWindowReopenAt,
+      holdPlayFuture: () => holdPlayFuture,
+      reopenProxyOnSeek: () => reopenProxyOnSeek,
+      staleUpdatePositionOnError: () => staleUpdatePositionOnError,
+      onMixedContainer: () => detectedMixedByteContainers++,
+    );
     instances.add(p);
     return p;
   }
 
   @override
   Future<DisposePlayerResponse> disposePlayer(
-          DisposePlayerRequest request) async =>
-      DisposePlayerResponse();
+      DisposePlayerRequest request) async {
+    for (final p in instances) {
+      if (p.id == request.id && !p.disposed) {
+        await p.dispose(DisposeRequest());
+      }
+    }
+    return DisposePlayerResponse();
+  }
 
   @override
   Future<DisposeAllPlayersResponse> disposeAllPlayers(
-          DisposeAllPlayersRequest request) async =>
-      DisposeAllPlayersResponse();
+      DisposeAllPlayersRequest request) async {
+    for (final p in instances) {
+      if (!p.disposed) {
+        await p.dispose(DisposeRequest());
+      }
+    }
+    return DisposeAllPlayersResponse();
+  }
 }
 
 class FakePlayer extends AudioPlayerPlatform {
-  FakePlayer(super.id, this.mediaPort);
+  FakePlayer(
+    super.id,
+    this.mediaPort, {
+    this.postReadyFailures = const {},
+    this.proxyWindowReopenAt = const {},
+    this.holdPlayFuture = _alwaysFalse,
+    this.reopenProxyOnSeek = _alwaysFalse,
+    this.staleUpdatePositionOnError = _alwaysFalse,
+    this.onMixedContainer,
+  });
+
+  static bool _alwaysFalse() => false;
 
   final int mediaPort;
+  final Map<String, PostReadyFailureSpec> postReadyFailures;
+  final Map<String, Duration> proxyWindowReopenAt;
+  final bool Function() holdPlayFuture;
+  final bool Function() reopenProxyOnSeek;
+  final bool Function() staleUpdatePositionOnError;
+  final void Function()? onMixedContainer;
+  int? _loadedFirstByte;
+  bool _boundaryReopenedCurrent = false;
+  Duration _stalePlatformPos = const Duration(milliseconds: 1);
+  DateTime _readyStartedAt = DateTime.now();
   final _eventCtl = StreamController<PlaybackEventMessage>.broadcast();
   final _dataCtl = StreamController<PlayerDataMessage>.broadcast();
+  Completer<PlayResponse>? _pendingPlayCompleter;
 
   /// Amendemen-2b (§2.2): batas model bangku untuk penyiapan
   /// anak awal di [load] — orde besarnya meniru timeout baca
@@ -268,10 +396,12 @@ class FakePlayer extends AudioPlayerPlatform {
 
   void _emitEvent(ProcessingStateMessage state) {
     if (disposed || _eventCtl.isClosed) return;
+    final useStaleAnchor =
+        staleUpdatePositionOnError() && state == ProcessingStateMessage.ready;
     _eventCtl.add(PlaybackEventMessage(
       processingState: state,
-      updateTime: DateTime.now(),
-      updatePosition: position,
+      updateTime: useStaleAnchor ? _readyStartedAt : DateTime.now(),
+      updatePosition: useStaleAnchor ? _stalePlatformPos : position,
       bufferedPosition:
           state == ProcessingStateMessage.ready ? _childDuration : position,
       duration: _childDuration,
@@ -279,6 +409,14 @@ class FakePlayer extends AudioPlayerPlatform {
       currentIndex: currentIndex,
       androidAudioSessionId: 42,
     ));
+  }
+
+  void _completePendingPlay() {
+    final pending = _pendingPlayCompleter;
+    _pendingPlayCompleter = null;
+    if (pending != null && !pending.isCompleted) {
+      pending.complete(PlayResponse());
+    }
   }
 
   /// Kegagalan penyiapan asinkron ala ExoPlayer: keadaan idle + kode
@@ -313,18 +451,21 @@ class FakePlayer extends AudioPlayerPlatform {
       return;
     }
     prepared = false;
+    _loadedFirstByte = null;
+    _boundaryReopenedCurrent = false;
     final child = children[index];
     Uri? uri;
     if (child is UriAudioSourceMessage) uri = Uri.tryParse(child.uri);
-    if (uri != null &&
-        uri.scheme == 'http' &&
-        (uri.host == '127.0.0.1' || uri.host == 'localhost') &&
-        uri.port != mediaPort) {
+    if (_isLocalProxyUri(uri)) {
       final client = HttpClient();
       try {
-        final req = await client.getUrl(uri);
+        final req = await client.getUrl(uri!);
         final res = await req.close();
-        await res.drain<void>();
+        int? first;
+        await for (final chunk in res) {
+          if (first == null && chunk.isNotEmpty) first = chunk.first;
+        }
+        _loadedFirstByte = first;
         if (res.statusCode >= 400) {
           throw StateError(
               'penyiapan anak $index ditolak proxy (HTTP ${res.statusCode})');
@@ -334,6 +475,65 @@ class FakePlayer extends AudioPlayerPlatform {
       }
     }
     prepared = true;
+  }
+
+  bool _isLocalProxyUri(Uri? uri) =>
+      uri != null &&
+      uri.scheme == 'http' &&
+      (uri.host == '127.0.0.1' || uri.host == 'localhost') &&
+      uri.port != mediaPort;
+
+  Uri? _currentChildUri() {
+    if (currentIndex < 0 || currentIndex >= children.length) return null;
+    final child = children[currentIndex];
+    return child is UriAudioSourceMessage ? Uri.tryParse(child.uri) : null;
+  }
+
+  Future<void> _reopenProxyRange(Uri uri, {required int byteOffset}) async {
+    final client = HttpClient();
+    try {
+      final req = await client.getUrl(uri);
+      req.headers.set(HttpHeaders.rangeHeader, 'bytes=$byteOffset-');
+      final res = await req.close();
+      int? first;
+      await for (final chunk in res) {
+        if (first == null && chunk.isNotEmpty) first = chunk.first;
+      }
+      if (res.statusCode >= 400) {
+        _triggerPostReadyFailure(
+          PostReadyFailureSpec(
+            failAfter: Duration.zero,
+            errorCode: 0,
+            errorMessage:
+                'Source error | natif: media3=2004 (ERROR_CODE_IO_BAD_HTTP_STATUS), sebab=InvalidResponseCodeException(Response code: ${res.statusCode})',
+          ),
+        );
+        return;
+      }
+      if (_loadedFirstByte != null &&
+          first != null &&
+          first != _loadedFirstByte) {
+        onMixedContainer?.call();
+        _triggerPostReadyFailure(
+          const PostReadyFailureSpec(
+            failAfter: Duration.zero,
+            errorCode: 0,
+            errorMessage:
+                'Source error | natif: media3=3003 (ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED), sebab=pola byte kontainer tercampur',
+          ),
+        );
+      }
+    } catch (e) {
+      _triggerPostReadyFailure(
+        PostReadyFailureSpec(
+          failAfter: Duration.zero,
+          errorCode: 0,
+          errorMessage: 'Source error | natif: sebab=$e',
+        ),
+      );
+    } finally {
+      client.close(force: true);
+    }
   }
 
   /// Penyiapan asinkron: berhasil → ready (+ putar bila diminta);
@@ -361,12 +561,71 @@ class FakePlayer extends AudioPlayerPlatform {
     _ticker ??= Timer.periodic(const Duration(milliseconds: 100), (_) {
       if (disposed || !playing || !prepared) return;
       position += const Duration(milliseconds: 100);
+      final trackId = _currentTrackId();
+      final reopenAt = trackId == null ? null : proxyWindowReopenAt[trackId];
+      if (reopenAt != null &&
+          !_boundaryReopenedCurrent &&
+          position >= reopenAt) {
+        final uri = _currentChildUri();
+        if (_isLocalProxyUri(uri)) {
+          _boundaryReopenedCurrent = true;
+          unawaited(_reopenProxyRange(uri!, byteOffset: 1048576));
+          return;
+        }
+      }
+      final spec = _postReadySpecForCurrent();
+      if (spec != null && position >= spec.failAfter) {
+        if (spec.once && trackId != null) {
+          postReadyFailures.remove(trackId);
+        }
+        _triggerPostReadyFailure(spec);
+        return;
+      }
       if (position >= _childDuration) {
         _onChildEnded();
-      } else {
+      } else if (!staleUpdatePositionOnError()) {
         _emitEvent(ProcessingStateMessage.ready);
       }
     });
+  }
+
+  String? _currentTrackId() {
+    if (currentIndex < 0 || currentIndex >= children.length) return null;
+    final child = children[currentIndex];
+    if (child is UriAudioSourceMessage) {
+      final tag = child.tag;
+      if (tag is MediaItem) {
+        final bar = tag.id.indexOf('|');
+        return bar >= 0 ? tag.id.substring(bar + 1) : tag.id;
+      }
+      if (tag is Map && tag['id'] is String) return tag['id'] as String;
+    }
+    return null;
+  }
+
+  PostReadyFailureSpec? _postReadySpecForCurrent() {
+    final trackId = _currentTrackId();
+    if (trackId == null) return null;
+    return postReadyFailures[trackId];
+  }
+
+  void _triggerPostReadyFailure(PostReadyFailureSpec spec) {
+    prepared = false;
+    if (disposed || _eventCtl.isClosed) return;
+    final eventPos =
+        staleUpdatePositionOnError() ? _stalePlatformPos : position;
+    _eventCtl.add(PlaybackEventMessage(
+      processingState: ProcessingStateMessage.idle,
+      updateTime: DateTime.now(),
+      updatePosition: eventPos,
+      bufferedPosition: eventPos,
+      duration: _childDuration,
+      icyMetadata: null,
+      currentIndex: currentIndex,
+      androidAudioSessionId: 42,
+      errorCode: spec.errorCode,
+      errorMessage: spec.errorMessage,
+    ));
   }
 
   void _onChildEnded() {
@@ -383,6 +642,7 @@ class FakePlayer extends AudioPlayerPlatform {
       position = _childDuration;
       _emitData();
       _emitEvent(ProcessingStateMessage.completed);
+      _completePendingPlay();
     }
   }
 
@@ -398,6 +658,10 @@ class FakePlayer extends AudioPlayerPlatform {
     children = _flatten(request.audioSourceMessage);
     currentIndex = request.initialIndex ?? 0;
     position = request.initialPosition ?? Duration.zero;
+    _stalePlatformPos = position > Duration.zero
+        ? position
+        : const Duration(milliseconds: 1);
+    _readyStartedAt = DateTime.now();
     prepared = false;
     _emitEvent(ProcessingStateMessage.buffering);
     // Model hibrida setia perangkat (Amendemen-2 §3): future load()
@@ -444,12 +708,22 @@ class FakePlayer extends AudioPlayerPlatform {
 
   @override
   Future<PlayResponse> play(PlayRequest request) async {
+    final wasPlayWhenReady = playWhenReady;
     playWhenReady = true;
     if (prepared && !disposed) {
       playing = true;
+      if (position == Duration.zero) {
+        _readyStartedAt = DateTime.now();
+      }
       _emitData();
       _emitEvent(ProcessingStateMessage.ready);
       _ensureTicker();
+    }
+    if (holdPlayFuture() && !wasPlayWhenReady && !disposed) {
+      _completePendingPlay();
+      final completer = Completer<PlayResponse>();
+      _pendingPlayCompleter = completer;
+      return completer.future;
     }
     return PlayResponse();
   }
@@ -458,6 +732,7 @@ class FakePlayer extends AudioPlayerPlatform {
   Future<PauseResponse> pause(PauseRequest request) async {
     playWhenReady = false;
     playing = false;
+    _completePendingPlay();
     _emitData();
     _emitEvent(ProcessingStateMessage.ready);
     return PauseResponse();
@@ -477,7 +752,17 @@ class FakePlayer extends AudioPlayerPlatform {
       return SeekResponse();
     }
     position = request.position ?? position;
+    if (request.position != null) {
+      _stalePlatformPos = request.position! > Duration.zero
+          ? request.position!
+          : const Duration(milliseconds: 1);
+      _readyStartedAt = DateTime.now();
+    }
     _emitEvent(ProcessingStateMessage.ready);
+    final uri = _currentChildUri();
+    if (reopenProxyOnSeek() && _isLocalProxyUri(uri)) {
+      unawaited(_reopenProxyRange(uri!, byteOffset: 1048576));
+    }
     return SeekResponse();
   }
 
@@ -485,7 +770,9 @@ class FakePlayer extends AudioPlayerPlatform {
   Future<DisposeResponse> dispose(DisposeRequest request) async {
     disposed = true;
     playing = false;
+    _completePendingPlay();
     _ticker?.cancel();
+    _ticker = null;
     return DisposeResponse();
   }
 
@@ -711,6 +998,14 @@ class BenchWorld {
 
   Future<BenchSession> openSession() async {
     _instanceBase = platform.instances.length;
+    platform.postReadyFailures.clear();
+    platform.proxyWindowReopenAt.clear();
+    platform.holdPlayFuture = false;
+    platform.reopenProxyOnSeek = false;
+    platform.staleUpdatePositionOnError = false;
+    platform.detectedMixedByteContainers = 0;
+    _server.adaptiveSeek403Rejects = 0;
+    _server.muxedServes = 0;
     final dir = await Directory.systemTemp.createTemp('formasibangku');
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;

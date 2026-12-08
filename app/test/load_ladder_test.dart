@@ -95,6 +95,14 @@ void main() {
       expect(l.advance(), 0);
       expect(l.orderForAttempt(), [0, 1, 2]);
     });
+
+    test('demoteToMuxed turun langsung dari proxy/adaptif ke anak muxed', () {
+      final l = ladder();
+      expect(l.stickyRung, LoadLadder.rungAdaptiveProxy);
+      expect(l.demoteToMuxed(), LoadLadder.rungMuxedUri);
+      expect(l.stickyRung, LoadLadder.rungMuxedUri);
+      expect(l.demoteToMuxed(), LoadLadder.rungMuxedUri);
+    });
   });
 
   group('childFor', () {
