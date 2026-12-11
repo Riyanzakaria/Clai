@@ -446,6 +446,33 @@ void main() {
       expect(h.calls['resolve'], resolvesBefore);
       expect(h.svc.stats.lastCause, DirectFailCause.excluded.label);
     });
+
+    test('stillWanted batal di tengah _attempt membuang sebelum mintToken', () async {
+      var wanted = true;
+      var mintCalls = 0;
+      final svc = DirectStreamService(
+        fetchWatchContext: (v) async => goodPage,
+        resolveDirectFormats: (t, {visitorData, signatureTimestamp, playerPoToken}) async {
+          wanted = false;
+          return DirectResolveData(playability: 'OK', formats: [directFmt()]);
+        },
+        fetchText: (u) async => 'JS',
+        readEnabled: () async => true,
+        buildSession: (html) async =>
+            const DirectSessionResult(ok: true, ttlSecs: 43200, visitorToken: 'VT'),
+        mintToken: (v) async {
+          mintCalls++;
+          return const DirectMintResult(ok: true, token: 'TOK');
+        },
+        solve: ({required playerJs, nChallenges = const [], sigChallenges = const [], playerKey}) async =>
+            EjsSolveOutcome(ok: true, n: {for (final c in nChallenges) c: c}),
+      );
+      await expectLater(
+        svc.tryResolve(track('SW'), StreamQuality.normal, stillWanted: () => wanted),
+        throwsA(isA<DirectSuperseded>()),
+      );
+      expect(mintCalls, 0);
+    });
   });
 
   group('ResolvingAudioSource — coba-ulang 403 sebelum vonis', () {

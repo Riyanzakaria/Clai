@@ -422,6 +422,29 @@ void main() {
     expect(fb!.mimeType, 'video/mp4');
     expect(fb.url, startsWith('https://'));
   });
+
+  test('enforceChunkInactivityTimeout: memutus aliran macet setelah chunk awal', () async {
+    final ctl = StreamController<List<int>>();
+    final guarded = enforceChunkInactivityTimeout(
+      ctl.stream,
+      timeout: const Duration(milliseconds: 60),
+    );
+    ctl.add([1, 2, 3]);
+    final chunks = <List<int>>[];
+    Object? err;
+    final done = Completer<void>();
+    guarded.listen(
+      chunks.add,
+      onError: (Object e) => err = e,
+      onDone: done.complete,
+    );
+    await done.future.timeout(const Duration(seconds: 2));
+    expect(chunks, [
+      [1, 2, 3],
+    ]);
+    expect(err, isA<TimeoutException>());
+    await ctl.close();
+  });
 }
 
 Future<({int status, List<int> bytes})> _httpGetRange(

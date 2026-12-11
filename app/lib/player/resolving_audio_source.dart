@@ -131,7 +131,10 @@ class ResolvingAudioSource extends StreamAudioSource {
   /// Bila [endInclusive] null: [start] == 0 mengirim GET penuh tanpa Range,
   /// [start] > 0 mengirim Range terbuka (`bytes=<start>-`) untuk jalur muxed.
   static Future<FetchedBytes> fetchHttpRange(Uri uri,
-      {required int start, int? endInclusive, String? userAgent}) async {
+      {required int start,
+      int? endInclusive,
+      String? userAgent,
+      Duration chunkTimeout = const Duration(seconds: 15)}) async {
     final req = await _client.getUrl(uri);
     req.headers.set(HttpHeaders.userAgentHeader, userAgent ?? playerUserAgent);
     if (endInclusive != null) {
@@ -147,7 +150,7 @@ class ResolvingAudioSource extends StreamAudioSource {
       contentLength: res.contentLength,
       contentRange: res.headers.value(HttpHeaders.contentRangeHeader),
       contentType: res.headers.contentType?.mimeType,
-      body: res,
+      body: enforceChunkInactivityTimeout(res, timeout: chunkTimeout),
     );
   }
 
@@ -482,6 +485,25 @@ Stream<List<int>> skipBytes(Stream<List<int>> source, int count) async* {
     }
   }
 }
+
+/// Terapkan timeout inaktivitas antar-chunk pada aliran byte HTTP agar soket
+/// yang membisu setelah header 200/206 tidak menahan proxy lokal tanpa batas.
+Stream<List<int>> enforceChunkInactivityTimeout(
+  Stream<List<int>> source, {
+  Duration timeout = const Duration(seconds: 15),
+}) =>
+    source.timeout(
+      timeout,
+      onTimeout: (sink) {
+        sink.addError(
+          TimeoutException(
+            'aliran byte macet >${timeout.inSeconds} dtk',
+            timeout,
+          ),
+        );
+        sink.close();
+      },
+    );
 
 void unawaited(Future<void> f) {
   f.catchError((_) => null);

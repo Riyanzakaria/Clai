@@ -540,7 +540,7 @@ class FakePlayer extends AudioPlayerPlatform {
   /// gagal → idle + kode galat; menggantung → senyap selamanya.
   void _prepareAsync(int index) {
     unawaited(_prepare(index).then((_) {
-      if (disposed) return;
+      if (disposed || index != currentIndex) return;
       _emitEvent(ProcessingStateMessage.ready);
       if (playWhenReady) {
         playing = true;
@@ -548,6 +548,7 @@ class FakePlayer extends AudioPlayerPlatform {
         _ensureTicker();
       }
     }).catchError((Object e) {
+      if (disposed || index != currentIndex) return;
       bsay('  [pemain $id] penyiapan anak $index GAGAL: $e '
           '— idle + kode galat');
       prepared = false;

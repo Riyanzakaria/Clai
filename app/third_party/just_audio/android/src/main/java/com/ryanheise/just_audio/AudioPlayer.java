@@ -837,6 +837,7 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
                 return allRenderers;
             };
             ExoPlayer.Builder builder = new ExoPlayer.Builder(context, renderersFactory);
+            builder.setWakeMode(C.WAKE_MODE_NETWORK);
             builder.setUseLazyPreparation(useLazyPreparation);
             if (loadControl != null) {
                 builder.setLoadControl(loadControl);
@@ -1082,7 +1083,18 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
     }
 
     public void seek(final long position, final Integer index, final Result result) {
-        if (processingState == ProcessingState.idle || processingState == ProcessingState.loading) {
+        if (processingState == ProcessingState.idle) {
+            result.success(new HashMap<String, Object>());
+            return;
+        }
+        if (processingState == ProcessingState.loading) {
+            if (player != null) {
+                int windowIndex = index != null ? index : player.getCurrentMediaItemIndex();
+                player.seekTo(windowIndex, position);
+                updateCurrentIndex();
+                updatePosition();
+                enqueuePlaybackEvent();
+            }
             result.success(new HashMap<String, Object>());
             return;
         }

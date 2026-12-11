@@ -1307,32 +1307,37 @@ class AudioPlayer {
   /// A `null` [position] seeks to the head of a live stream.
   Future<void> seek(final Duration? position, {int? index}) async {
     if (_disposed) return;
-    _pluginLoadRequest?.resetInitialSeekValues();
-    switch (processingState) {
-      case ProcessingState.loading:
-        return;
-      default:
-        try {
-          _seeking = true;
-          final prevPlaybackEvent = playbackEvent;
-          _playerEventSubject.add(playerEvent.copyWith(
-            playbackEvent: prevPlaybackEvent.copyWith(
-              updatePosition: position,
-              updateTime: DateTime.now(),
-            ),
-          ));
-          _positionDiscontinuitySubject.add(PositionDiscontinuity(
-              PositionDiscontinuityReason.seek,
-              prevPlaybackEvent,
-              playbackEvent));
-          await (await _platform)
-              .seek(SeekRequest(position: position, index: index));
-          if (playing && !_active) {
-            _setPlatformActive(true)?.catchError((dynamic e) async => null);
-          }
-        } finally {
-          _seeking = false;
-        }
+    if (processingState == ProcessingState.loading) {
+      final req = _pluginLoadRequest;
+      if (req != null) {
+        if (index != null) req.initialIndex = index;
+        req.initialPosition = position;
+      }
+      if (!_active || _playlist.children.isEmpty) return;
+    } else {
+      _pluginLoadRequest?.resetInitialSeekValues();
+    }
+    try {
+      _seeking = true;
+      final prevPlaybackEvent = playbackEvent;
+      _playerEventSubject.add(playerEvent.copyWith(
+        playbackEvent: prevPlaybackEvent.copyWith(
+          updatePosition: position ?? prevPlaybackEvent.updatePosition,
+          currentIndex: index ?? prevPlaybackEvent.currentIndex,
+          updateTime: DateTime.now(),
+        ),
+      ));
+      _positionDiscontinuitySubject.add(PositionDiscontinuity(
+          PositionDiscontinuityReason.seek,
+          prevPlaybackEvent,
+          playbackEvent));
+      await (await _platform)
+          .seek(SeekRequest(position: position, index: index));
+      if (playing && !_active) {
+        _setPlatformActive(true)?.catchError((dynamic e) async => null);
+      }
+    } finally {
+      _seeking = false;
     }
   }
 
