@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 import 'package:dio/dio.dart';
@@ -8,6 +9,7 @@ import '../../data/app_db.dart';
 import '../../domain/models.dart';
 import '../../services/direct_stream_service.dart';
 import '../../services/observability.dart';
+import '../../player/resolving_audio_source.dart' show ResolvingAudioSource;
 import '../music_provider.dart';
 import 'direct_types.dart';
 import 'innertube.dart';
@@ -61,6 +63,32 @@ final _streamClients = <_ClientCtx>[
       'Mozilla/5.0 (PlayStation; PlayStation 4/8.00) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.4 Safari/605.1.15'),
 ];
 
+/// Klien pemutar on-device:
+/// dua klien player on-device tanpa login cookie & tanpa backend yang
+/// dipanggil ke `https://www.youtube.com/youtubei/v1/player?prettyPrint=false`
+/// (tanpa parameter `key=`), dengan `X-Goog-Visitor-Id` anonim dan probe awal
+/// `&range=0-1023` sebelum format dipilih.
+const _uaVisionOs =
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15';
+const _uaIosProducer =
+    'com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)';
+final _onDevicePlayerClients = <_ClientCtx>[
+  const _ClientCtx('VISIONOS', '1.02', _uaVisionOs, {
+    'deviceMake': 'Apple',
+    'deviceModel': 'RealityDevice17,1',
+    'osName': 'visionOS',
+    'osVersion': '26.5.23O471',
+    'userAgent': _uaVisionOs,
+  }),
+  const _ClientCtx('IOS_PRODUCER', '0.147.945', _uaIosProducer, {
+    'deviceMake': 'Apple',
+    'deviceModel': 'iPhone16,2',
+    'osName': 'iPhone',
+    'osVersion': '18.3.2.22D82',
+    'userAgent': _uaIosProducer,
+  }),
+];
+
 /// Tabel versi klien CADANGAN terbundel (Blueprint 5.5, Sapuan D-21):
 /// bila versi utama ditolak sumber (HTTP 400 / playability ditolak karena
 /// versi), resolusi menaiki tangga versi ini — maks 3 versi per klien —
@@ -104,7 +132,12 @@ Future<T> _withRetry<T>(Future<T> Function() op) async {
 }
 
 class YtMusicProvider
-    implements MusicProvider, FreshResolution, MuxedCacheInvalidator {
+    implements
+        MusicProvider,
+        FreshResolution,
+        TargetedFreshResolution,
+        MuxedCacheInvalidator,
+        DirectCacheInvalidator {
   final AppDb db;
   final Dio _dio = Dio(BaseOptions(
     connectTimeout: const Duration(seconds: 5),
@@ -133,16 +166,26 @@ class YtMusicProvider
   /// Pipa putar melaporkan URL DIRECT trek ini ditolak edge: layanan
   /// menandai sesi basi (penolakan ke-1) atau mengecualikan trek
   /// (penolakan ke-2). Lihat [DirectStreamService.markFetchRejected].
+  final Map<TrackKey, StreamInfo> _onDeviceStreamCache = {};
+
   void noteDirectFetchRejected(TrackKey key) {
     directService.markFetchRejected(key);
     // BEDAH §b-8: URL yang ditolak edge tidak boleh dilayani lagi dari
     // slot DB oleh rantai warisan — bersihkan cache DB trek ini juga.
+    _onDeviceStreamCache.remove(key);
     _muxedCache.remove(key);
     unawaited(db.clearStreamCacheFor(key));
   }
 
   @override
   void clearMuxedCacheFor(TrackKey key) => _muxedCache.remove(key);
+
+  @override
+  void clearDirectCacheFor(TrackKey key) {
+    _onDeviceStreamCache.remove(key);
+    directService.clearCacheFor(key);
+    directService.clearTrackExclusion(key);
+  }
 
   /// Pemanasan malas sesi DIRECT sesudah putar pertama (tak memblokir).
   void prewarmDirect(Track track) {
@@ -155,14 +198,100 @@ class YtMusicProvider
   @override
   String get displayName => 'YouTube Music';
 
-  Future<Map<String, dynamic>> _post(String endpoint, _ClientCtx ctx, Map<String, dynamic> body) async {
+  String? _anonVisitorData;
+  DateTime? _anonVisitorDataAt;
+  Future<String?>? _anonVisitorInFlight;
+  static const Duration _anonVisitorTtl = Duration(minutes: 30);
+
+  /// (`/youtubei/v1/visitor_id`): ambil `visitorData`
+  /// anonim (tanpa login cookie, tanpa WebView) dan cache 30 menit agar
+  /// seluruh panggilan InnerTube `player` membawa header `X-Goog-Visitor-Id`
+  /// + `context.client.visitorData`. Gagal diam-diam (null) tanpa memblokir.
+  Future<String?> _anonymousVisitorData() {
+    final cached = _anonVisitorData;
+    final at = _anonVisitorDataAt;
+    if (cached != null &&
+        at != null &&
+        DateTime.now().difference(at) < _anonVisitorTtl) {
+      return Future.value(cached);
+    }
+    return _anonVisitorInFlight ??= () async {
+      try {
+        for (final (url, clientCtx) in [
+          (
+            'https://music.youtube.com/youtubei/v1/visitor_id?prettyPrint=false',
+            _webRemix,
+          ),
+          (
+            'https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false',
+            const _ClientCtx('WEB', '2.20250901.01.00', _uaWeb),
+          ),
+        ]) {
+          try {
+            final res = await _dio
+                .post(
+                  url,
+                  data: clientCtx.context(),
+                  options: Options(headers: {
+                    'User-Agent': clientCtx.userAgent,
+                    'X-YouTube-Client-Name': _clientHeaderId(clientCtx.name),
+                    'X-YouTube-Client-Version': clientCtx.version,
+                    'Content-Type': 'application/json',
+                  }),
+                )
+                .timeout(const Duration(milliseconds: 2500));
+            final data = res.data;
+            if (data is Map) {
+              final vd =
+                  asMap(data['responseContext'])?['visitorData'] as String?;
+              if (vd != null && vd.isNotEmpty) {
+                _anonVisitorData = vd;
+                _anonVisitorDataAt = DateTime.now();
+                return vd;
+              }
+            }
+          } catch (_) {
+            continue;
+          }
+        }
+        return null;
+      } finally {
+        _anonVisitorInFlight = null;
+      }
+    }();
+  }
+
+  static Map<String, dynamic> _mergeClientContext(
+    _ClientCtx ctx, {
+    String? visitorData,
+  }) {
+    final base = ctx.context();
+    if (visitorData == null || visitorData.isEmpty) return base;
+    final ctxMap = Map<String, dynamic>.from(base['context'] as Map);
+    final clientMap = Map<String, dynamic>.from(ctxMap['client'] as Map);
+    clientMap['visitorData'] = visitorData;
+    ctxMap['client'] = clientMap;
+    return {'context': ctxMap};
+  }
+
+  Future<Map<String, dynamic>> _post(
+    String endpoint,
+    _ClientCtx ctx,
+    Map<String, dynamic> body, {
+    String? visitorData,
+  }) async {
     final res = await _withRetry(() => _dio.post(
           'https://music.youtube.com/youtubei/v1/$endpoint?key=$_webKey&prettyPrint=false',
-          data: {...ctx.context(), ...body},
+          data: {
+            ..._mergeClientContext(ctx, visitorData: visitorData),
+            ...body,
+          },
           options: Options(headers: {
             'User-Agent': ctx.userAgent,
             'X-YouTube-Client-Name': _clientHeaderId(ctx.name),
             'X-YouTube-Client-Version': ctx.version,
+            if (visitorData != null && visitorData.isNotEmpty)
+              'X-Goog-Visitor-Id': visitorData,
             'Origin': 'https://music.youtube.com',
             'Referer': 'https://music.youtube.com/',
             'Content-Type': 'application/json',
@@ -177,9 +306,150 @@ class YtMusicProvider
         'WEB_REMIX' => '67', 'WEB' => '1', 'ANDROID' => '3', 'IOS' => '5',
         'TVHTML5' => '7', 'TVHTML5_SIMPLY_EMBEDDED_PLAYER' => '85', 'ANDROID_VR' => '28',
         'VISIONOS' => '101',
+        'IOS_PRODUCER' => '92',
         'WEB_EMBEDDED_PLAYER' => '56',
         _ => '1',
       };
+
+  static final HttpClient _probeHttpClient = HttpClient()
+    ..connectionTimeout = const Duration(seconds: 4);
+
+  /// Daftar nama klien player on-device.
+  static List<String> get onDevicePlayerClientNames =>
+      _onDevicePlayerClients.map((c) => c.name).toList(growable: false);
+
+  /// Header numerik `X-YouTube-Client-Name` untuk klien bernama (terverifikasi
+  /// dari definisi klien: `VISIONOS=101`, `IOS_PRODUCER=92`).
+  static String clientHeaderIdFor(String name) => _clientHeaderId(name);
+
+  /// Urutkan klien player on-device dengan memindahkan klien yang
+  /// UA-nya baru tertolak ke belakang.
+  static List<String> orderOnDeviceClientNames({
+    String? rejectedUserAgent,
+    Set<String> trackRejectedUas = const {},
+  }) {
+    final demoted = <String>{
+      ...trackRejectedUas,
+      if (rejectedUserAgent != null && rejectedUserAgent.isNotEmpty)
+        rejectedUserAgent,
+    };
+    if (demoted.isEmpty) return onDevicePlayerClientNames;
+    final fresh = <String>[];
+    final back = <String>[];
+    for (final c in _onDevicePlayerClients) {
+      if (demoted.contains(c.userAgent)) {
+        back.add(c.name);
+      } else {
+        fresh.add(c.name);
+      }
+    }
+    return [...fresh, ...back];
+  }
+
+  /// :
+  /// POST ke `https://www.youtube.com/youtubei/v1/player?prettyPrint=false`
+  /// TANPA parameter `key=`, TANPA cookie login, membawa `X-Goog-Visitor-Id`
+  /// anonim dan `User-Agent` pasangan persis klien.
+  Future<Map<String, dynamic>> _postNoKeyPlayer(
+    _ClientCtx ctx,
+    Map<String, dynamic> body, {
+    String? visitorData,
+    String baseUrl = 'https://www.youtube.com',
+  }) async {
+    final res = await _withRetry(() => _dio.post(
+          '$baseUrl/youtubei/v1/player?prettyPrint=false',
+          data: {
+            ..._mergeClientContext(ctx, visitorData: visitorData),
+            ...body,
+          },
+          options: Options(headers: {
+            'User-Agent': ctx.userAgent,
+            'X-YouTube-Client-Name': _clientHeaderId(ctx.name),
+            'X-YouTube-Client-Version': ctx.version,
+            if (visitorData != null && visitorData.isNotEmpty)
+              'X-Goog-Visitor-Id': visitorData,
+            'Origin': baseUrl,
+            'Referer': '$baseUrl/',
+            'Content-Type': 'application/json',
+          }),
+        ));
+    final data = res.data;
+    if (data is! Map) {
+      throw ProviderDegradedException('respons bukan JSON pada player (no-key)');
+    }
+    return data.cast<String, dynamic>();
+  }
+
+  /// : probe verifikasi awal 1 KiB
+  /// (`&range=0-1023`) dengan `User-Agent` pasangan persis klien sebelum format
+  /// dipilih. Menerima HTTP 200 atau 206 lalu segera menutup respons.
+  static Future<bool> probeRangeHead1KiB(
+    String url, {
+    required String userAgent,
+    Duration timeout = const Duration(seconds: 4),
+  }) async {
+    final parsed = Uri.tryParse(url);
+    if (parsed == null || !parsed.hasScheme) return false;
+    final probeUri = ResolvingAudioSource.withRangeQueryParam(
+      parsed,
+      start: 0,
+      endInclusive: 1023,
+    );
+    try {
+      final req = await _probeHttpClient.getUrl(probeUri).timeout(timeout);
+      req.headers.set(HttpHeaders.userAgentHeader, userAgent);
+      final res = await req.close().timeout(timeout);
+      final ok = res.statusCode == HttpStatus.ok ||
+          res.statusCode == HttpStatus.partialContent;
+      unawaited(res.drain<void>().catchError((_) {}));
+      return ok;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// : saring `adaptiveFormats`
+  /// audio secara paralel lewat [probeUrl] (`&range=0-1023`) sebelum
+  /// [pickStreamFormat] memilih format terbaik. Mengembalikan null bila seluruh
+  /// kandidat URL audio ditolak edge agar resolver langsung pindah klien.
+  static Future<Map<String, dynamic>?> filterProbedAdaptiveFormats(
+    Map<String, dynamic> playerResponse,
+    Future<bool> Function(String url) probeUrl,
+  ) async {
+    final sd = asMap(playerResponse['streamingData']);
+    if (sd == null) return null;
+    final adaptive = asList(sd['adaptiveFormats']);
+    final audioCandidates = <Map<String, dynamic>>[];
+    for (final e in adaptive) {
+      final m = asMap(e);
+      if (m == null) continue;
+      final mime = (m['mimeType'] as String?) ?? '';
+      final url = m['url'];
+      if (mime.startsWith('audio/') && url is String && url.isNotEmpty) {
+        audioCandidates.add(m);
+      }
+    }
+    if (audioCandidates.isEmpty) return null;
+    final verdicts = await Future.wait(
+      audioCandidates.map((m) async {
+        try {
+          return await probeUrl(m['url'] as String);
+        } catch (_) {
+          return false;
+        }
+      }),
+    );
+    final verified = <Map<String, dynamic>>[];
+    for (var i = 0; i < audioCandidates.length; i++) {
+      if (verdicts[i]) verified.add(audioCandidates[i]);
+    }
+    if (verified.isEmpty) return null;
+    final newSd = Map<String, dynamic>.from(sd);
+    newSd['adaptiveFormats'] = verified;
+    final copy = Map<String, dynamic>.from(playerResponse);
+    copy['streamingData'] = newSd;
+    return copy;
+  }
 
   @override
   Future<SearchResults> search(String query) async {
@@ -464,15 +734,24 @@ class YtMusicProvider
   /// Mengembalikan info aliran (null bila klien ini tidak menghasilkan URL audio
   /// langsung) beserta uraian hasil untuk laporan. Galat DILEMPAR ke pemanggil.
   Future<({StreamInfo? info, String detail, bool region})> _probeClient(
-      _ClientCtx client, String videoId, StreamQuality quality) async {
+      _ClientCtx client, String videoId, StreamQuality quality,
+      {bool Function()? stillWanted, int? preferredItag}) async {
     final versions = _clientVersionFallbacks[client.name] ?? [client.version];
     Object? lastError;
     for (final v in versions.take(3)) {
+      if (stillWanted != null && !stillWanted()) {
+        throw const DirectSuperseded();
+      }
       final ctx = v == client.version
           ? client
           : _ClientCtx(client.name, v, client.userAgent, client.extra);
       try {
-        return await _probeClientOnce(ctx, videoId, quality);
+        return await _probeClientOnce(
+          ctx,
+          videoId,
+          quality,
+          preferredItag: preferredItag,
+        );
       } on DioException catch (e) {
         if (e.response?.statusCode == 400) {
           lastError = e;
@@ -485,19 +764,22 @@ class YtMusicProvider
   }
 
   Future<({StreamInfo? info, String detail, bool region})> _probeClientOnce(
-      _ClientCtx client, String videoId, StreamQuality quality) async {
+      _ClientCtx client, String videoId, StreamQuality quality,
+      {int? preferredItag}) async {
     final body = <String, dynamic>{
       'videoId': videoId,
       'playbackContext': {'contentPlaybackContext': {'vis': 0, 'splay': false, 'lactMilliseconds': '-1',
           'signatureTimestamp': await _signatureTimestamp()}},
       'racyCheckOk': true, 'contentCheckOk': true,
     };
+    final vd = await _anonymousVisitorData();
     final Map<String, dynamic> res;
     if (client.name == 'TVHTML5_SIMPLY_EMBEDDED_PLAYER') {
-      body['context'] = {...client.context()['context'] as Map, 'thirdParty': {'embedUrl': 'https://www.youtube.com/'}};
-      res = await _postWithContext('player', client, body);
+      final merged = _mergeClientContext(client, visitorData: vd)['context'] as Map;
+      body['context'] = {...merged, 'thirdParty': {'embedUrl': 'https://www.youtube.com/'}};
+      res = await _postWithContext('player', client, body, visitorData: vd);
     } else {
-      res = await _post('player', client, body);
+      res = await _post('player', client, body, visitorData: vd);
     }
     final ps = asMap(res['playabilityStatus']);
     final status = ps?['status'] as String? ?? '(tanpa status)';
@@ -508,7 +790,12 @@ class YtMusicProvider
       return (info: null, detail: 'playabilityStatus=$status${reason.isEmpty ? '' : ' — $reason'}',
           region: isRegionUnavailable(status, reason));
     }
-    final s = pickStreamFormat(res, quality);
+    final s = pickStreamFormat(
+      res,
+      quality,
+      userAgent: client.userAgent,
+      preferredItag: preferredItag,
+    );
     if (s != null) {
       final sd = asMap(res['streamingData']);
       final total = [...asList(sd?['adaptiveFormats']), ...asList(sd?['formats'])].length;
@@ -523,6 +810,18 @@ class YtMusicProvider
     return (info: null, detail: 'OK tetapi 0 URL audio langsung (${fmts.length} format, $ciphered tanpa URL/cipher)', region: false);
   }
 
+  /// Batas tunggu pemanggil untuk DIRECT-1 ():
+  /// Menjaga cold-start WebView/BotGuard (8–15 dtk di emulator) tidak
+  /// menyandera pemutar melewati ambang terkunci suspectThreshold (6 dtk).
+  /// Saat batas tunggu tercapai, pemutar langsung jatuh ke rantai warisan
+  /// sementara pemanasan sesi DIRECT-1 tetap tuntas di latar.
+  static const Duration directColdCallerBudget = Duration(milliseconds: 2500);
+  static const Duration directWarmCallerBudget = Duration(seconds: 4);
+  static const Duration directFreshColdCallerBudget =
+      Duration(milliseconds: 3500);
+  static const Duration directFreshWarmCallerBudget =
+      Duration(milliseconds: 3500);
+
   @override
   Future<StreamInfo> resolveStream(Track track, StreamQuality quality,
       {bool Function()? stillWanted}) async {
@@ -534,13 +833,28 @@ class YtMusicProvider
     // perintah pemintanya sudah dikalahkan, Ronde 8054) DIBIARKAN naik:
     // jatuh ke rantai warisan akan membakar resolusi kedua untuk
     // pekerjaan yang memang sudah mati.
-    final direct = await directService.tryResolve(track, quality,
-        stillWanted: stillWanted);
+    final direct = await directService.tryResolve(
+      track,
+      quality,
+      stillWanted: stillWanted,
+      callerBudget: directService.hasWarmSession
+          ? directWarmCallerBudget
+          : directColdCallerBudget,
+    );
     if (direct != null) {
-      await db.cacheStream(track.key, direct);
+      // : jangan tulis URL DIRECT-1 (&pot= + UA Firefox) ke tabel
+      // stream_cache SQLite yang tak punya kolom user_agent — biarkan tetap
+      // di _memoryCache DirectStreamService dengan pasangan UA–URL utuh.
       return direct;
     }
-    final info = await _resolveLegacyChain(track, quality);
+    if (stillWanted != null && !stillWanted()) {
+      throw const DirectSuperseded();
+    }
+    final info = await _resolveLegacyChain(
+      track,
+      quality,
+      stillWanted: stillWanted,
+    );
     directService.noteLegacyPath();
     return info;
   }
@@ -552,13 +866,202 @@ class YtMusicProvider
   /// ke cache — penyegaran menggantikan entri mati, bukan
   /// menonaktifkan cache untuk semua orang.
   @override
-  Future<StreamInfo> resolveStreamFresh(Track track, StreamQuality quality) async {
-    final direct = await directService.tryResolve(track, quality, forceFresh: true);
+  Future<StreamInfo> resolveStreamFresh(Track track, StreamQuality quality) =>
+      resolveStreamFreshForItag(track, quality);
+
+  /// Apakah [url] adalah URL jalur DIRECT-1 ber-token `&pot=` yang terikat
+  /// pada pasangan UA Firefox ([kDirectPathUserAgent]).
+  static bool isDirectPotUrl(String url) =>
+      url.contains('&pot=') || url.contains('?pot=');
+
+  /// : UA klien warisan yang baru saja ditolak HTTP 403/410 di rentang
+  /// tengah per trek (TTL 5 menit), agar penyegaran dan bangun-ulang merotasi
+  /// ke klien lain (IOS / ANDROID_VR) alih-alih kembali ke klien mati yang sama.
+  final Map<TrackKey, ({Set<String> uas, DateTime at})> _rejectedLegacyUas = {};
+  static const Duration _rejectedLegacyUaTtl = Duration(minutes: 5);
+
+  /// Urutkan daftar klien warisan dengan memindahkan klien yang UA-nya
+  /// tertolak ke belakang agar klien lain (mis. IOS, ANDROID_VR) dicoba dulu.
+  static List<String> orderLegacyClientNames({
+    String? rejectedUserAgent,
+    Set<String> trackRejectedUas = const {},
+  }) {
+    final demoted = <String>{
+      ...trackRejectedUas,
+      if (rejectedUserAgent != null && rejectedUserAgent.isNotEmpty)
+        rejectedUserAgent,
+    };
+    if (demoted.isEmpty) {
+      return _streamClients.map((c) => c.name).toList(growable: false);
+    }
+    final fresh = <String>[];
+    final back = <String>[];
+    for (final c in _streamClients) {
+      if (demoted.contains(c.userAgent)) {
+        back.add(c.name);
+      } else {
+        fresh.add(c.name);
+      }
+    }
+    return [...fresh, ...back];
+  }
+
+  List<_ClientCtx> _orderedOnDeviceClientsFor(
+    TrackKey key, {
+    String? rejectedUserAgent,
+  }) {
+    final now = DateTime.now();
+    final entry = _rejectedLegacyUas[key];
+    final active = (entry != null &&
+            now.difference(entry.at) <= _rejectedLegacyUaTtl)
+        ? entry.uas
+        : const <String>{};
+    final demoted = <String>{
+      ...active,
+      if (rejectedUserAgent != null && rejectedUserAgent.isNotEmpty)
+        rejectedUserAgent,
+    };
+    if (demoted.isEmpty) return _onDevicePlayerClients;
+    final fresh = <_ClientCtx>[];
+    final back = <_ClientCtx>[];
+    for (final c in _onDevicePlayerClients) {
+      if (demoted.contains(c.userAgent)) {
+        back.add(c);
+      } else {
+        fresh.add(c);
+      }
+    }
+    return [...fresh, ...back];
+  }
+
+  Future<({StreamInfo? info, String detail, bool region})> _probeOnDeviceClient(
+    _ClientCtx client,
+    String videoId,
+    StreamQuality quality, {
+    int? preferredItag,
+  }) async {
+    final body = <String, dynamic>{
+      'videoId': videoId,
+      'racyCheckOk': true,
+      'contentCheckOk': true,
+    };
+    final vd = await _anonymousVisitorData();
+    final res = await _postNoKeyPlayer(client, body, visitorData: vd);
+    final ps = asMap(res['playabilityStatus']);
+    final status = ps?['status'] as String? ?? '(tanpa status)';
+    if (status != 'OK') {
+      final reason = ps?['reason'] as String? ?? simpleText(ps?['messages']) ?? '';
+      return (
+        info: null,
+        detail: 'playabilityStatus=$status${reason.isEmpty ? '' : ' — $reason'}',
+        region: isRegionUnavailable(status, reason),
+      );
+    }
+    final filtered = await filterProbedAdaptiveFormats(
+      res,
+      (url) => probeRangeHead1KiB(url, userAgent: client.userAgent),
+    );
+    if (filtered == null) {
+      return (
+        info: null,
+        detail: '${client.name}: semua URL audio gagal probe &range=0-1023',
+        region: false,
+      );
+    }
+    final s = pickStreamFormat(
+      filtered,
+      quality,
+      userAgent: client.userAgent,
+      preferredItag: preferredItag,
+    );
+    if (s != null) {
+      return (
+        info: s,
+        detail: 'OK (${client.name}) — URL lulus probe 1 KiB (itag ${s.itag})',
+        region: false,
+      );
+    }
+    return (
+      info: null,
+      detail: '${client.name}: tidak ada format audio cocok',
+      region: false,
+    );
+  }
+
+  List<_ClientCtx> _orderedLegacyClientsFor(
+    TrackKey key, {
+    String? rejectedUserAgent,
+  }) {
+    final now = DateTime.now();
+    final entry = _rejectedLegacyUas[key];
+    final active = (entry != null &&
+            now.difference(entry.at) <= _rejectedLegacyUaTtl)
+        ? entry.uas
+        : const <String>{};
+    if (entry != null && now.difference(entry.at) > _rejectedLegacyUaTtl) {
+      _rejectedLegacyUas.remove(key);
+    }
+    final demoted = <String>{
+      ...active,
+      if (rejectedUserAgent != null && rejectedUserAgent.isNotEmpty)
+        rejectedUserAgent,
+    };
+    if (demoted.isEmpty) return _streamClients;
+    final fresh = <_ClientCtx>[];
+    final back = <_ClientCtx>[];
+    for (final c in _streamClients) {
+      if (demoted.contains(c.userAgent)) {
+        back.add(c);
+      } else {
+        fresh.add(c);
+      }
+    }
+    return [...fresh, ...back];
+  }
+
+  @override
+  Future<StreamInfo> resolveStreamFreshForItag(
+    Track track,
+    StreamQuality quality, {
+    int? preferredItag,
+    bool invalidateDirectSession = false,
+    String? rejectedUserAgent,
+  }) async {
+    if (invalidateDirectSession) {
+      // : URL DIRECT-1 sendiri ditolak 403/410 di rentang tengah —
+      // segarkan sesi BotGuard sekali tanpa mengecualikan trek 5 menit.
+      directService.invalidateSession();
+    }
+    if (!invalidateDirectSession &&
+        rejectedUserAgent != null &&
+        rejectedUserAgent.isNotEmpty) {
+      final now = DateTime.now();
+      final prev = _rejectedLegacyUas[track.key];
+      final set = (prev != null &&
+              now.difference(prev.at) <= _rejectedLegacyUaTtl)
+          ? {...prev.uas, rejectedUserAgent}
+          : <String>{rejectedUserAgent};
+      _rejectedLegacyUas[track.key] = (uas: set, at: now);
+    }
+    final direct = await directService.tryResolve(
+      track,
+      quality,
+      forceFresh: true,
+      preferredItag: preferredItag,
+      callerBudget: directService.hasWarmSession
+          ? directFreshWarmCallerBudget
+          : directFreshColdCallerBudget,
+    );
     if (direct != null) {
-      await db.cacheStream(track.key, direct);
       return direct;
     }
-    final info = await _resolveLegacyChain(track, quality, skipCacheRead: true);
+    final info = await _resolveLegacyChain(
+      track,
+      quality,
+      skipCacheRead: true,
+      preferredItag: preferredItag,
+      rejectedUserAgent: rejectedUserAgent,
+    );
     directService.noteLegacyPath();
     return info;
   }
@@ -568,18 +1071,87 @@ class YtMusicProvider
   /// [skipCacheRead] (Ronde 8102): jangan layani dari cache DB —
   /// resolusi segar jalur unduh; hasil tetap di-cache-kan.
   Future<StreamInfo> _resolveLegacyChain(Track track, StreamQuality quality,
-      {bool skipCacheRead = false}) async {
+      {bool skipCacheRead = false,
+      bool Function()? stillWanted,
+      int? preferredItag,
+      String? rejectedUserAgent}) async {
+    if (stillWanted != null && !stillWanted()) {
+      throw const DirectSuperseded();
+    }
+    if (!skipCacheRead) {
+      final memHit = _onDeviceStreamCache[track.key];
+      if (memHit != null &&
+          memHit.expiresAt.isAfter(DateTime.now()) &&
+          streamCacheFitsQuality(memHit, quality) &&
+          (preferredItag == null || memHit.itag == preferredItag)) {
+        return memHit;
+      }
+    }
     final cached = skipCacheRead ? null : await db.cachedStream(track.key);
+    if (stillWanted != null && !stillWanted()) {
+      throw const DirectSuperseded();
+    }
     // Cache hanya berlaku bila tingkatnya cocok (streamCacheFitsQuality):
     // entri Normal tidak boleh menyabotase permintaan Rendah hemat data.
-    if (cached != null && streamCacheFitsQuality(cached, quality)) return cached;
+    if (cached != null &&
+        !isDirectPotUrl(cached.url) &&
+        streamCacheFitsQuality(cached, quality)) {
+      return cached;
+    }
     Object? lastError;
     var regionSeen = false;
-    for (final client in _streamClients) {
+    // Coba rantai on-device (VISIONOS -> IOS_PRODUCER di
+    // www.youtube.com/youtubei/v1/player?prettyPrint=false tanpa key +
+    // X-Goog-Visitor-Id + probe awal &range=0-1023) sebelum rantai warisan.
+    final onDeviceClients = _orderedOnDeviceClientsFor(
+      track.key,
+      rejectedUserAgent: rejectedUserAgent,
+    );
+    for (final client in onDeviceClients) {
+      if (stillWanted != null && !stillWanted()) {
+        throw const DirectSuperseded();
+      }
       try {
-        final r = await _probeClient(client, track.playableRef, quality);
+        final r = await _probeOnDeviceClient(
+          client,
+          track.playableRef,
+          quality,
+          preferredItag: preferredItag,
+        );
+        if (r.info != null) {
+          // Simpan di memori agar pasangan UA–URL (VISIONOS/IOS_PRODUCER) utuh;
+          // jangan tulis ke SQLite stream_cache yang tidak punya kolom user_agent.
+          _onDeviceStreamCache[track.key] = r.info!;
+          return r.info!;
+        }
+        if (r.region) regionSeen = true;
+      } on DirectSuperseded {
+        rethrow;
+      } catch (e) {
+        lastError = e;
+        continue;
+      }
+    }
+    final clients = _orderedLegacyClientsFor(
+      track.key,
+      rejectedUserAgent: rejectedUserAgent,
+    );
+    for (final client in clients) {
+      if (stillWanted != null && !stillWanted()) {
+        throw const DirectSuperseded();
+      }
+      try {
+        final r = await _probeClient(
+          client,
+          track.playableRef,
+          quality,
+          stillWanted: stillWanted,
+          preferredItag: preferredItag,
+        );
         if (r.info != null) { await db.cacheStream(track.key, r.info!); return r.info!; }
         if (r.region) regionSeen = true;
+      } on DirectSuperseded {
+        rethrow;
       } catch (e) {
         lastError = e;
         continue; // turun rantai (Blueprint 5.4)
@@ -1865,12 +2437,20 @@ class YtMusicProvider
   Future<StreamInfo?> resolveMuxedFallbackFresh(Track track) =>
       _resolveMuxedFallback(track, skipCacheRead: true);
 
+  /// 3 klien aktif yang cepat & sah untuk cadangan muxed (ANDROID, IOS,
+  /// ANDROID_VR) — menghindari klien WEB/TVHTML5 yang lambat/UNPLAYABLE.
+  static final List<_ClientCtx> _muxedFallbackClients =
+      _streamClients.take(3).toList(growable: false);
+
+  /// Daftar nama klien yang dicoba oleh [_resolveMuxedFallback].
+  static List<String> get muxedFallbackClientNames =>
+      _muxedFallbackClients.map((c) => c.name).toList(growable: false);
+
   Future<StreamInfo?> _resolveMuxedFallback(Track track,
       {bool skipCacheRead = false}) async {
     final hit = skipCacheRead ? null : _muxedCache[track.key];
     if (hit != null && hit.expiresAt.isAfter(DateTime.now())) return hit;
-    // Hanya dua klien terdepan yang terbukti hidup (probe v4/v4.1).
-    for (final client in _streamClients.take(2)) {
+    for (final client in _muxedFallbackClients) {
       try {
         final body = <String, dynamic>{
           'videoId': track.playableRef,
@@ -1878,7 +2458,9 @@ class YtMusicProvider
               'signatureTimestamp': await _signatureTimestamp()}},
           'racyCheckOk': true, 'contentCheckOk': true,
         };
-        final res = await _post('player', client, body);
+        final vd = await _anonymousVisitorData();
+        final res = await _post('player', client, body, visitorData: vd)
+            .timeout(const Duration(seconds: 3));
         final s = pickMuxedFallbackFormat(res, userAgent: client.userAgent);
         if (s != null) {
           _muxedCache[track.key] = s;
@@ -1892,7 +2474,12 @@ class YtMusicProvider
     return null;
   }
 
-  Future<Map<String, dynamic>> _postWithContext(String endpoint, _ClientCtx ctx, Map<String, dynamic> body) async {
+  Future<Map<String, dynamic>> _postWithContext(
+    String endpoint,
+    _ClientCtx ctx,
+    Map<String, dynamic> body, {
+    String? visitorData,
+  }) async {
     final res = await _withRetry(() => _dio.post(
           'https://music.youtube.com/youtubei/v1/$endpoint?key=$_webKey&prettyPrint=false',
           data: body,
@@ -1900,6 +2487,8 @@ class YtMusicProvider
             'User-Agent': ctx.userAgent,
             'X-YouTube-Client-Name': _clientHeaderId(ctx.name),
             'X-YouTube-Client-Version': ctx.version,
+            if (visitorData != null && visitorData.isNotEmpty)
+              'X-Goog-Visitor-Id': visitorData,
             'Content-Type': 'application/json',
           }),
         ));

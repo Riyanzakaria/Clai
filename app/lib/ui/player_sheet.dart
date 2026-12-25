@@ -208,6 +208,13 @@ class PlayerSheet extends ConsumerWidget {
               handler.loadInFlight || handler.loadSuspectStalled,
           statusNetworkSuspect: () => handler.networkSuspect,
           statusNetworkLabel: context.l10n.playerNetworkTrouble,
+          statusAutoStopped: () =>
+              handler.lastPauseCause == PauseCause.autoStop,
+          statusAutoStopLabel: handler.autoStoppedQueueEnded
+              ? context.l10n.noticeQueueEnded
+              : context.l10n.noticeAutoStop,
+          statusRetryLabel: context.l10n.commonRetry,
+          onRetryAutoStop: () => handler.playNow(),
           waveformData:
               current == null ? null : recorder.dataFor(current.key),
           onClose: () => Navigator.of(context).pop(),
@@ -476,8 +483,20 @@ class _StatusSlot extends StatefulWidget {
   final String bufferingLabel;
   final bool networkSuspect;
   final String networkLabel;
-  const _StatusSlot({required this.buffering, required this.bufferingLabel,
-      this.networkSuspect = false, this.networkLabel = ''});
+  final bool autoStopped;
+  final String autoStopLabel;
+  final String retryLabel;
+  final VoidCallback? onRetry;
+  const _StatusSlot({
+    required this.buffering,
+    required this.bufferingLabel,
+    this.networkSuspect = false,
+    this.networkLabel = '',
+    this.autoStopped = false,
+    this.autoStopLabel = '',
+    this.retryLabel = '',
+    this.onRetry,
+  });
   @override
   State<_StatusSlot> createState() => _StatusSlotState();
 }
@@ -517,9 +536,57 @@ class _StatusSlotState extends State<_StatusSlot> {
 
   @override
   Widget build(BuildContext context) {
+    if (widget.autoStopped && widget.autoStopLabel.isNotEmpty) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 6),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Flexible(
+              flex: 3,
+              child: Text(
+                widget.autoStopLabel,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                    fontSize: 12, color: ClaiColors.inkSecondary),
+              ),
+            ),
+            if (widget.onRetry != null && widget.retryLabel.isNotEmpty) ...[
+              const SizedBox(width: 6),
+              Flexible(
+                flex: 2,
+                child: Semantics(
+                  button: true,
+                  label: widget.retryLabel,
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: widget.onRetry,
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(
+                        widget.retryLabel,
+                        maxLines: 1,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: ClaiColors.signal,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+      );
+    }
     if (_showBuffering && widget.buffering) {
       return Text(
           widget.networkSuspect ? widget.networkLabel : widget.bufferingLabel,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
           style: const TextStyle(fontSize: 12, color: ClaiColors.inkFaint));
     }
     return const Text('', style: TextStyle(fontSize: 12));
@@ -584,6 +651,10 @@ class PlayerBoardBody extends ConsumerWidget {
   final bool Function()? statusExtraLoading;
   final bool Function()? statusNetworkSuspect;
   final String statusNetworkLabel;
+  final bool Function()? statusAutoStopped;
+  final String statusAutoStopLabel;
+  final String statusRetryLabel;
+  final VoidCallback? onRetryAutoStop;
   final VoidCallback onClose;
   final VoidCallback onMore;
   final VoidCallback onLike;
@@ -617,6 +688,10 @@ class PlayerBoardBody extends ConsumerWidget {
     this.statusExtraLoading,
     this.statusNetworkSuspect,
     this.statusNetworkLabel = '',
+    this.statusAutoStopped,
+    this.statusAutoStopLabel = '',
+    this.statusRetryLabel = '',
+    this.onRetryAutoStop,
     required this.onClose,
     required this.onMore,
     required this.onLike,
@@ -1064,6 +1139,7 @@ class PlayerBoardBody extends ConsumerWidget {
                       initialData: initialPlaybackState,
                       builder: (context, psSnap) {
                         final st = psSnap.data?.processingState;
+                        final playing = psSnap.data?.playing ?? false;
                         return _StatusSlot(
                           buffering: st == AudioProcessingState.buffering ||
                               st == AudioProcessingState.loading ||
@@ -1074,6 +1150,11 @@ class PlayerBoardBody extends ConsumerWidget {
                           networkSuspect:
                               statusNetworkSuspect?.call() ?? false,
                           networkLabel: statusNetworkLabel,
+                          autoStopped: !playing &&
+                              (statusAutoStopped?.call() ?? false),
+                          autoStopLabel: statusAutoStopLabel,
+                          retryLabel: statusRetryLabel,
+                          onRetry: onRetryAutoStop,
                         );
                       },
                     ),
@@ -1763,6 +1844,7 @@ class _LegacySeekBarState extends State<_LegacySeekBar> {
               initialData: handler.playbackState.valueOrNull,
               builder: (context, ps) {
                 final st = ps.data?.processingState;
+                final playing = ps.data?.playing ?? false;
                 final buffering = st == AudioProcessingState.buffering ||
                     st == AudioProcessingState.loading ||
                     // Ronde Niat-Putar: muat dari keadaan jeda tidak
@@ -1790,6 +1872,13 @@ class _LegacySeekBarState extends State<_LegacySeekBar> {
                   // teksnya kalimat jujur soal koneksi.
                   networkSuspect: handler.networkSuspect,
                   networkLabel: context.l10n.playerNetworkTrouble,
+                  autoStopped:
+                      !playing && handler.lastPauseCause == PauseCause.autoStop,
+                  autoStopLabel: handler.autoStoppedQueueEnded
+                      ? context.l10n.noticeQueueEnded
+                      : context.l10n.noticeAutoStop,
+                  retryLabel: context.l10n.commonRetry,
+                  onRetry: () => handler.playNow(),
                 );
               },
             ),

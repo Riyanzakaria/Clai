@@ -100,7 +100,8 @@ void main() {
         'void _onIndexChanged(int sourceIndex) {',
         'void _syncEngineToCore(int fullIndex',
       );
-      expect('_urlAttempts.remove(t.key.toString());'.allMatches(onIdx).length,
+      expect(onIdx, contains('final targetKeyStr = t.key.toString();'));
+      expect('_urlAttempts.remove(targetKeyStr);'.allMatches(onIdx).length,
           2);
 
       final ramp = bodyBetween(
@@ -441,7 +442,7 @@ void main() {
         'void _syncEngineToCore(int fullIndex',
       );
       expect(
-        '_lastCommittedSourceKey = t.key.toString();'.allMatches(onIdx).length,
+        '_lastCommittedSourceKey = targetKeyStr;'.allMatches(onIdx).length,
         2,
       );
 

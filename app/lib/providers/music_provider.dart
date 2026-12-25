@@ -58,10 +58,29 @@ abstract interface class FreshResolution {
   Future<StreamInfo?> resolveMuxedFallbackFresh(Track track);
 }
 
+/// Optional provider capability for mid-stream URL refresh targeting a
+/// specific [preferredItag] (), enabling in-place upgrade from a
+/// legacy anonymous URL to a DIRECT-1 PoToken URL of the same container/itag.
+abstract interface class TargetedFreshResolution {
+  Future<StreamInfo> resolveStreamFreshForItag(
+    Track track,
+    StreamQuality quality, {
+    int? preferredItag,
+    bool invalidateDirectSession = false,
+    String? rejectedUserAgent,
+  });
+}
+
 /// Optional provider capability to drop in-memory muxed fallback caches
 /// for a track before a recovery retry.
 abstract interface class MuxedCacheInvalidator {
   void clearMuxedCacheFor(TrackKey key);
+}
+
+/// Optional provider capability to drop in-memory direct-path caches
+/// for a track before a recovery retry.
+abstract interface class DirectCacheInvalidator {
+  void clearDirectCacheFor(TrackKey key);
 }
 
 /// Satu percobaan klien pada rantai resolusi — bahan laporan Diagnostik Putar (v4.1).

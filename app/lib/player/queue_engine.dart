@@ -574,7 +574,7 @@ class QueueEngine {
     version++;
   }
 
-  /// Langkah maju khusus jalur crossfade (F2, ADR-002): mengambil trek
+  /// Langkah maju khusus jalur crossfade (F2, ): mengambil trek
   /// berikutnya dari antrean efektif (manual → lanjutan → autoplay) dengan
   /// semantik yang sama seperti pemindahan alami di handler gapless — trek
   /// lama masuk riwayat sesi, trek baru menjadi current. Repeat-Semua atas

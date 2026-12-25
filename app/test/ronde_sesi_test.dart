@@ -211,9 +211,29 @@ void main() {
     final sheetSrc = File('lib/ui/player_sheet.dart').readAsStringSync();
 
     test('A1: tik koherensi mengumpan tiga sinyal jendela sah', () {
-      expect(src, contains('recoveryInProgress: _recovering || _recoveryPending'));
+      expect(src, contains('recoveryInProgress: _recoveryOrPendingOwnsCurrentGen'));
       expect(src, contains('xfBusy: _xfRamping || _xfInstallBusy'));
       expect(src, contains('otherPlayerSounding: _idlePlayer.playing'));
+      expect(
+        src,
+        contains(
+          'bool get _recoveryOwnsCurrentGen =>\n'
+          '      _recovering && isCurrentGenOwner(_activeRecoveryGen, _playGen);',
+        ),
+      );
+      expect(
+        src,
+        contains(
+          'bool get _recoveryOrPendingOwnsCurrentGen =>\n'
+          '      _recoveryOwnsCurrentGen ||\n'
+          '      (_recoveryPending && isCurrentGenOwner(_recoveryPendingGen, _playGen));',
+        ),
+      );
+      expect(src, contains('int? _advanceRecoveryGeneration(int? expectedGen)'));
+      expect(
+        src,
+        contains('_recoveryPendingGen != null && _recoveryPendingGen != _playGen'),
+      );
     });
 
     test('A2: galat susulan berkunci + gugur tercatat', () {
@@ -317,8 +337,8 @@ void main() {
       expect(sheetSrc, contains('playerNetworkTrouble'));
     });
 
-    test('C3: umpan loading ditangguhkan selama _recovering', () {
-      expect(src, contains('if (_recovering) _loadingWatchdog.reset();'));
+    test('C3: umpan loading ditangguhkan selama kepemilikan pemulihan aktif', () {
+      expect(src, contains('if (_recoveryOwnsCurrentGen) _loadingWatchdog.reset();'));
     });
 
     test('D: status-pemain dari stream terbitan, bukan playerStateStream',
@@ -352,25 +372,25 @@ void main() {
     test('sebab jaringan membuktikan jaringan', () {
       for (final cause in const [
         DirectFailCause.context,
-        DirectFailCause.session,
         DirectFailCause.resolution,
-        DirectFailCause.minter,
         DirectFailCause.rejected,
         DirectFailCause.timeout,
-        DirectFailCause.engine,
-        DirectFailCause.solver,
         DirectFailCause.unknown,
       ]) {
         expect(directCauseProvesNetwork(cause), isTrue, reason: cause.name);
       }
     });
 
-    test('noFormat dan sebab gerbang tidak membuktikan jaringan', () {
+    test('noFormat, gerbang, dan sebab WebView lokal tidak membuktikan jaringan', () {
       for (final cause in const [
         DirectFailCause.noFormat,
         DirectFailCause.disabled,
         DirectFailCause.demoted,
         DirectFailCause.excluded,
+        DirectFailCause.engine,
+        DirectFailCause.session,
+        DirectFailCause.solver,
+        DirectFailCause.minter,
       ]) {
         expect(directCauseProvesNetwork(cause), isFalse, reason: cause.name);
       }

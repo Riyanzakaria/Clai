@@ -185,7 +185,7 @@ void main() {
     });
 
     test('dikalahkan → berhenti SEBELUM pembersihan gagal-total', () {
-      final guardAt = play.indexOf('if (gen != _playGen) return;', callAt);
+      final guardAt = play.indexOf('if (gen != _playGen)', callAt);
       final cleanupAt =
           play.indexOf('pembangunan sumber sesi pulih gagal total', callAt);
       expect(guardAt, greaterThan(callAt),
@@ -197,7 +197,7 @@ void main() {
     });
 
     test('diperiksa ulang sesudah seek & sisa jendela diisi di latar', () {
-      expect(count(play, 'if (gen != _playGen) return;'), 2,
+      expect(count(play, 'if (gen != _playGen)'), 2,
           reason: 'satu penjaga sesudah bangun, satu lagi sesudah seek');
       // Ronde 8092 (F2): perluasan kini membawa generasi situs ini.
       final extendAt =
@@ -236,7 +236,7 @@ void main() {
               'setiap situs panggil wajib meneruskan generasi (klaim baru '
               'atau generasi berjalan) — panggilan polos menghidupkan lagi '
               'penyakit sentak-balik 8057');
-      expect(count(src, '_rebuildTail(gen:'), 5,
+      expect(count(src, '_rebuildTail(gen:'), 4,
           reason: 'lima situs panggil: lanjut otomatis, sinkron '
               'mutasi, pemulihan galat ×2, bangun ulang bersih rentang tengah '
               '(B-02 memindahkan skipToNext ke takeNextForCrossfade + _buildOrNotify)');
@@ -293,41 +293,37 @@ void main() {
     });
 
     test('_onPlayerError: kedua coba-ulang memakai generasi berjalan', () {
+      final helper = bodyBetween(
+          '_tryGaplessSameTrackRebuild({',
+          'Future<void> _recoverFromPlayerError(Object e) async');
       final body = bodyBetween(
           'Future<void> _onPlayerError(Object e) async',
           'Future<void> onTaskRemoved');
-      expect(count(body, '_rebuildTail(gen: _playGen)'), 2,
+      expect(count(body, 'await _tryGaplessSameTrackRebuild('), 2,
           reason: 'coba-ulang URL segar + coba-ulang anak tangga berikutnya');
-      // Sejak amendemen pintu (F1) kedua coba-ulang pemulihan
-      // dibungkus tenggat langkah (.timeout(stepDeadline)) —
-      // pengawasan langkah milik pemulihan; disiplin generasi
-      // (tanpa ++_playGen, tanpa firstOnly) tidak berubah.
-      // Sejak perbaikan Item A (KTR-027 lanjutan): hasil bangun
-      // ulang ditangkap ke variabel — false TANPA lemparan tidak
-      // lagi kembali senyap (itu memarkir sesi: kegagalan yang
-      // disampaikan pengawas hilang dan jam upaya menerbitkan cap
-      // ulang berkala tanpa kemajuan), melainkan jatuh ke blok
-      // penghitungan sesudah penjaga supersesi generasi. Maksud
-      // kontrak lama tetap utuh: pemulihan yang dikalahkan
-      // generasi yang lebih baru berhenti; yang tidak dikalahkan
-      // tidak boleh menghilang.
+      expect(count(helper, '_rebuildTail(gen: _playGen, firstOnly: true)'), 1,
+          reason: 'helper bangun ulang gapless memakai generasi berjalan + firstOnly');
       expect(
-          count(body,
-              'rebuilt = await _rebuildTail(gen: _playGen).timeout(stepDeadline);'),
-          2,
+          helper,
+          contains('rebuilt = await _rebuildTail(gen: _playGen, firstOnly: true)'),
           reason:
-              'kedua coba-ulang menangkap hasil bangun ulang untuk '
+              'helper menangkap hasil bangun ulang untuk '
               'keputusan jatuh-ke-penghitungan Item A');
       expect(
-          count(body, 'if (recoveryGen != _playGen) return;'),
-          2,
+          helper,
+          contains('unawaited(_extendSourceToQueue(gen: recoveryGen));'),
+          reason: 'ekor antrean tetap diperpanjang di latar sesudah kepala pulih');
+      expect(helper, contains('if (recoveryGen != _playGen) {'),
           reason:
               'pemulihan yang dikalahkan berhenti — pemain milik perintah '
               'yang lebih baru, bukan untuk diputar dari sini');
+      expect(helper, contains('return (done: true, recoveryGen: recoveryGen);'));
       expect(body, isNot(contains('++_playGen')),
           reason: 'pemulihan galat tidak boleh mengalahkan ketukan pengguna');
-      expect(body, isNot(contains('firstOnly: true')),
-          reason: 'coba-ulang memulihkan ekor utuh seperti perilaku lama');
+      expect(helper, contains('firstOnly: true'),
+          reason: 'coba-ulang gapless memulihkan kepala cepat lalu memperpanjang ekor di latar');
+      expect(helper, contains('unawaited(_extendSourceToQueue(gen: recoveryGen));'),
+          reason: 'ekor antrean tetap dipulihkan di latar sesudah kepala mendarat');
     });
   });
 }

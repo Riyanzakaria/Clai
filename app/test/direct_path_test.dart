@@ -338,6 +338,55 @@ void main() {
           isTrue);
     });
 
+    test('jahitan lain melempar Future<Never> → penyebab asli muncul di semua pembungkus timeout',
+        () async {
+      Future<void> checkThrow({
+        DirectWatchFetcher? fetchWatch,
+        DirectFormatsResolver? resolveFormats,
+        DirectTokenMinter? mintToken,
+        DirectSolver? solve,
+        required String expectedError,
+      }) async {
+        final svc = DirectStreamService(
+          fetchWatchContext: fetchWatch ?? (v) async => goodPage,
+          resolveDirectFormats: resolveFormats ??
+              (t, {visitorData, signatureTimestamp, playerPoToken}) async =>
+                  DirectResolveData(playability: 'OK', formats: [directFmt()]),
+          fetchText: (u) async => 'JS',
+          readEnabled: () async => true,
+          buildSession: (html) async =>
+              const DirectSessionResult(ok: true, ttlSecs: 43200, visitorToken: 'VT'),
+          mintToken:
+              mintToken ?? (v) async => const DirectMintResult(ok: true, token: 'TOK'),
+          solve: solve ??
+              ({required playerJs, nChallenges = const [], sigChallenges = const [], playerKey}) async =>
+                  const EjsSolveOutcome(ok: true, n: {'RAWN': 'RAWN'}),
+        );
+        expect(await svc.tryResolve(track('V1'), StreamQuality.normal), isNull);
+        expect(svc.stats.lastCause, DirectFailCause.unknown.label);
+        expect(svc.stats.lastError, contains(expectedError));
+      }
+
+      await checkThrow(
+        fetchWatch: (v) async => throw StateError('watch gagal'),
+        expectedError: 'watch gagal',
+      );
+      await checkThrow(
+        resolveFormats: (t, {visitorData, signatureTimestamp, playerPoToken}) async =>
+            throw StateError('resolusi gagal'),
+        expectedError: 'resolusi gagal',
+      );
+      await checkThrow(
+        mintToken: (v) async => throw StateError('cetak gagal'),
+        expectedError: 'cetak gagal',
+      );
+      await checkThrow(
+        solve: ({required playerJs, nChallenges = const [], sigChallenges = const [], playerKey}) async =>
+            throw StateError('solver gagal'),
+        expectedError: 'solver gagal',
+      );
+    });
+
     test('gerbang eksekusi: saklar dibalik saat antre → percobaan menunggu dilewati', () async {
       var enabled = true;
       var resolveCalls = 0;
@@ -445,6 +494,33 @@ void main() {
       expect(await h.svc.tryResolve(t, StreamQuality.normal), isNull);
       expect(h.calls['resolve'], resolvesBefore);
       expect(h.svc.stats.lastCause, DirectFailCause.excluded.label);
+    });
+
+    test('stillWanted batal di tengah _attempt membuang sebelum mintToken', () async {
+      var wanted = true;
+      var mintCalls = 0;
+      final svc = DirectStreamService(
+        fetchWatchContext: (v) async => goodPage,
+        resolveDirectFormats: (t, {visitorData, signatureTimestamp, playerPoToken}) async {
+          wanted = false;
+          return DirectResolveData(playability: 'OK', formats: [directFmt()]);
+        },
+        fetchText: (u) async => 'JS',
+        readEnabled: () async => true,
+        buildSession: (html) async =>
+            const DirectSessionResult(ok: true, ttlSecs: 43200, visitorToken: 'VT'),
+        mintToken: (v) async {
+          mintCalls++;
+          return const DirectMintResult(ok: true, token: 'TOK');
+        },
+        solve: ({required playerJs, nChallenges = const [], sigChallenges = const [], playerKey}) async =>
+            EjsSolveOutcome(ok: true, n: {for (final c in nChallenges) c: c}),
+      );
+      await expectLater(
+        svc.tryResolve(track('SW'), StreamQuality.normal, stillWanted: () => wanted),
+        throwsA(isA<DirectSuperseded>()),
+      );
+      expect(mintCalls, 0);
     });
   });
 

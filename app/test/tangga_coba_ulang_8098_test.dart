@@ -134,9 +134,9 @@ void main() {
         failures.where((f) => f.$1 == LoadLadder.rungAdaptiveProxy),
         hasLength(1),
         reason: 'kegagalan anak proxy dicatat sekali, terpisah');
-    expect(demoted, [LoadLadder.rungMuxedUri],
-        reason: 'demosi terhitung persis seperti tanpa coba-ulang');
-    expect(l.stickyRung, LoadLadder.rungMuxedUri);
+    expect(demoted, isEmpty,
+        reason: 'kemenangan muxed tidak memindah pemenang lengket lintas trek');
+    expect(l.stickyRung, LoadLadder.rungAdaptiveProxy);
   });
 
   test('penyiap menolak (false) → tidak ada percobaan kedua; alur lama',
@@ -281,9 +281,7 @@ void main() {
     var failAll = false;
     Future<int> load() => l.run(
           attempt: (rung) async {
-            if (failAll ||
-                rung == LoadLadder.rungAdaptiveProxy ||
-                rung == LoadLadder.rungAdaptiveUri) {
+            if (failAll || rung == LoadLadder.rungAdaptiveProxy) {
               throw StateError('gugur');
             }
           },
@@ -292,23 +290,18 @@ void main() {
             return true;
           },
         );
-    await load(); // demosi ke muxed (adaptif URI gugur 2× dalam run ini)
-    expect(prepareCalls, 1);
-    // Run-run berikutnya di anak ter-demosi: masa percobaan 8093 pada
-    // kemenangan ke-5 mencoba adaptif lagi — dan run ITU pun membawa
-    // jatah coba-ulangnya sendiri.
+    await load(); // demosi ke adaptif URI (proxy gugur, URI menang)
+    expect(l.stickyRung, LoadLadder.rungAdaptiveUri);
+    // 5 kemenangan di URI memenuhi ambang awal → run berikutnya masa percobaan:
+    // urutan [proxy, URI, muxed]; failAll memicu 1 coba-ulang URI pada run itu.
     for (var i = 0; i < 5; i++) {
       await load();
     }
-    // Ronde 8099: urutan run percobaan dari lengket muxed adalah
-    // [proxy, muxed, adaptif URI] (rotasi rancangan §2) — agar run
-    // percobaan mencapai anak adaptif URI, muxed dibuat ikut gugur
-    // pada run ini; run berakhir gagal total, lengket tidak bergerak.
     failAll = true;
     await expectLater(load(), throwsStateError);
-    expect(prepareCalls, 2,
+    expect(prepareCalls, 1,
         reason: 'satu coba-ulang per run, termasuk run masa percobaan');
-    expect(l.stickyRung, LoadLadder.rungMuxedUri);
+    expect(l.stickyRung, LoadLadder.rungAdaptiveUri);
   });
 
   test(

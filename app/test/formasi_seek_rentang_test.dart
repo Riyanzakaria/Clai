@@ -87,7 +87,19 @@ void main() {
       expect(s.handler.lastPauseCause, PauseCause.none);
       expect(s.handler.debugLoadRung, LoadLadder.rungMuxedUri);
 
-      // Putar ulang trek yang sama sesudahnya wajib tetap sehat.
+      // Trek berikutnya harus kembali mencoba audio-only (muxed tidak lengket lintas trek).
+      await s.handler.skipToNext();
+      expect(
+        await waitFor(
+          () => world.playingNow && s.handler.engine.current?.id == id2,
+          label: '$prefix: trek berikutnya mulai berbunyi',
+          timeout: const Duration(seconds: 15),
+        ),
+        isTrue,
+      );
+      expect(s.handler.debugLoadRung, LoadLadder.rungAdaptiveProxy);
+
+      // Putar ulang trek id1 sesudahnya wajib tetap sehat.
       await s.handler.playTracks(tracks, 0, kind: 'search', label: 'Seek $prefix');
       expect(
         await waitFor(
@@ -446,20 +458,21 @@ void main() {
         );
         expect(s.handler.debugLoadRung, LoadLadder.rungMuxedUri);
 
-        // Sekarang trek baru dimuat langsung dari rungMuxedUri lalu mengalami galat 2008 pasca-seek.
+        // Sekarang trek baru mulai dari audio-only, lalu memicu sendiri demosi muxed pada galat 2008 pasca-seek.
         final muxTrack = bt('already_mux', secs: 30);
         final failuresBefore = GateMetrics.instance.playbackFailures;
         await s.handler.playTracks([muxTrack], 0, kind: 'search', label: 'MuxSeek');
         expect(
           await waitFor(
             () => world.playingNow && s.handler.engine.current?.id == muxTrack.id,
-            label: 'already_mux berbunyi di anak muxed',
+            label: 'already_mux berbunyi di anak audio-only',
             timeout: const Duration(seconds: 15),
           ),
           isTrue,
         );
+        expect(s.handler.debugLoadRung, LoadLadder.rungAdaptiveProxy);
         await Future<void>.delayed(const Duration(milliseconds: 300));
-        // Spam seek cepat lalu memicu kegagalan 2008 sekali sebelum instans segar bersih.
+        // Spam seek cepat lalu memicu kegagalan 2008 sekali sebelum instans muxed bersih.
         await s.handler.seek(const Duration(seconds: 11));
         await s.handler.seek(const Duration(seconds: 16));
         world.platform.postReadyFailures[muxTrack.id] = const PostReadyFailureSpec(
@@ -472,22 +485,82 @@ void main() {
         expect(
           await waitFor(
             () =>
-                tap.has('bangun-ulang-rentang') &&
+                tap.ofKindWith('tangga-demosi-rentang', muxTrack.title).isNotEmpty &&
                 world.playingNow &&
                 s.handler.position >= const Duration(seconds: 15),
-            label: 'instans muxed segar dibangun ulang di target terbaru (>=15 dtk)',
+            label: 'already_mux mendemosi dirinya ke muxed bersih di target terbaru (>=15 dtk)',
             timeout: const Duration(seconds: 20),
           ),
           isTrue,
           reason: tap.dump(),
         );
+        expect(s.handler.debugLoadRung, LoadLadder.rungMuxedUri);
+
+        // Trek pemenang yang memang sudah di muxed sejak muat awal + galat 2008 →
+        // membangun ulang instans muxed segar ('bangun-ulang-rentang') di target,
+        // sementara trek berikutnya tetap mulai di audio-only.
+        final muxWin = bt('mux_win', secs: 30);
+        s.provider.modeOverride = (t, {required isMuxed}) {
+          if (t.id == muxWin.id) {
+            return isMuxed ? BenchMode.adaptiveSeek403 : BenchMode.fail;
+          }
+          return s.provider.modeOf(t);
+        };
+        await s.handler.playTracks([muxWin], 0, kind: 'search', label: 'MuxWin');
+        expect(
+          await waitFor(
+            () => world.playingNow && s.handler.engine.current?.id == muxWin.id,
+            label: 'mux_win menang langsung di anak muxed',
+            timeout: const Duration(seconds: 15),
+          ),
+          isTrue,
+          reason: tap.dump(),
+        );
+        expect(s.handler.debugLoadRung, LoadLadder.rungMuxedUri);
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        await s.handler.seek(const Duration(seconds: 11));
+        await s.handler.seek(const Duration(seconds: 16));
+        world.platform.postReadyFailures[muxWin.id] = const PostReadyFailureSpec(
+          failAfter: Duration.zero,
+          errorCode: 0,
+          errorMessage:
+              'Source error | natif: media3=2008 (ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)',
+          once: true,
+        );
+        expect(
+          await waitFor(
+            () =>
+                tap.ofKindWith('bangun-ulang-rentang', muxWin.title).isNotEmpty &&
+                world.playingNow &&
+                s.handler.position >= const Duration(seconds: 15),
+            label: 'mux_win membangun ulang instans muxed segar di target terbaru (>=15 dtk)',
+            timeout: const Duration(seconds: 20),
+          ),
+          isTrue,
+          reason: tap.dump(),
+        );
+        expect(s.handler.debugLoadRung, LoadLadder.rungMuxedUri);
+
+        final afterMux = bt('after_mux', secs: 30);
+        await s.handler.playTracks([afterMux], 0, kind: 'search', label: 'AfterMux');
+        expect(
+          await waitFor(
+            () => world.playingNow && s.handler.engine.current?.id == afterMux.id,
+            label: 'trek berikutnya tetap mulai di audio-only',
+            timeout: const Duration(seconds: 15),
+          ),
+          isTrue,
+          reason: tap.dump(),
+        );
+        expect(s.handler.debugLoadRung, LoadLadder.rungAdaptiveProxy);
         expect(exclusions, 0);
         expect(GateMetrics.instance.playbackFailures - failuresBefore, 0);
       } finally {
+        s.provider.modeOverride = null;
         tap.stop();
         await s.close();
       }
-    });
+    }, timeout: const Timeout(Duration(seconds: 60)));
 
     test('sapuan setia-HP: trek terakhir, gagal pasca-seek jendela tengah, kegagalan kedua anti-loop, & pasok balik 500 ms', () async {
       // 1) Trek terakhir di antrean (single-track) dengan updatePosition=1ms pada error -> pulih >= 1000ms & selesai.

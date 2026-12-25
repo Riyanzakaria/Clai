@@ -13,7 +13,7 @@ import '../services/waveform.dart';
 import '../services/observability.dart';
 
 /// Basis data lokal Clai — skema fisik TECHNICAL-BLUEPRINT Bab 2 (SQLite).
-/// ADR-003: sqflite menggantikan drift; aturan migrasi Bab 2.5 tetap berlaku penuh:
+/// : sqflite menggantikan drift; aturan migrasi Bab 2.5 tetap berlaku penuh:
 /// cadangan pra-migrasi wajib, kegagalan migrasi membuka cadangan, data pengguna tidak boleh hilang.
 class AppDb {
   static const dbName = 'clai.db';

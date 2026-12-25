@@ -471,12 +471,12 @@ void main() {
         'Future<void> skipToPrevious() async',
       );
       final advAt = body.indexOf('_glAnchor.advance(');
-      final logAt = body.indexOf('_logPerintahLompat(');
+      final logAt = body.lastIndexOf('_logPerintahLompat(');
       final claimAt = body.indexOf('final gen = ++_playGen;');
       expect(advAt, greaterThanOrEqualTo(0));
       expect(logAt, greaterThan(advAt));
       expect(claimAt, greaterThan(logAt));
-      expect(body, contains('glAdv!.target!.title'));
+      expect(body, contains('glTarget.title'));
       expect('++_playGen'.allMatches(body).length, 1);
     });
 
@@ -508,7 +508,10 @@ void main() {
         'Future<void> skipToNext() async',
         'Future<void> skipToPrevious() async',
       );
-      expect(body, contains('if (glTarget != null && _glAnchor.windowIndex >= 0)'));
+      expect(
+        body,
+        contains(
+            'if (!ignoreGlWindow && glTarget != null && _glAnchor.windowIndex >= 0)'));
       expect(body, contains('_kickGaplessChase();'));
       expect(
         body,

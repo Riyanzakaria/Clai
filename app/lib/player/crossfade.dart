@@ -1,6 +1,6 @@
 import 'dart:math' as math;
 
-/// Matematika transisi audio (F2, ADR-002) — murni & teruji.
+/// Matematika transisi audio (F2, ) — murni & teruji.
 ///
 /// Crossfade memakai kurva equal-power (cosinus/sinus): pada tengah transisi
 /// kedua lagu masing-masing berbunyi pada 0,707 (≈ −3 dB), sehingga kenyaringan

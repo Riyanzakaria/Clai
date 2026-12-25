@@ -118,7 +118,7 @@ void main() {
         'Future<void> _xfSwapToPreloaded(Track next) async {',
         '/// Pakai preload terpasang bila ada untuk trek ini',
       );
-      final playAt = body.indexOf('await incoming.play();');
+      final playAt = body.indexOf('_startPlaybackAsync(incoming);');
       final pauseAt = body.indexOf('await outgoing.pause();');
       final flipAt = body.indexOf('_xfActiveB = !_xfActiveB;');
       final castAt = body.indexOf('_xfRebroadcastAfterFlip();');

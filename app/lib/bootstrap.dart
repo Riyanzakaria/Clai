@@ -187,7 +187,7 @@ class _ClaiBootstrapAppState extends State<ClaiBootstrapApp> {
           config: AudioServiceConfig(
             androidNotificationChannelId: 'com.riyanzakaria.clai.audio',
             androidNotificationChannelName: 'Clai — Pemutaran',
-            // ADR-001: layanan tetap foreground saat jeda — memulai lagi tidak perlu startForeground dari latar.
+            // : layanan tetap foreground saat jeda — memulai lagi tidak perlu startForeground dari latar.
             // androidNotificationOngoing SENGAJA tidak dipasang: audio_service melarangnya bersama
             // androidStopForegroundOnPause: false (assertion di AudioServiceConfig) — dan tak perlu,
             // karena layanan yang selalu foreground membuat notifikasinya memang selalu ongoing.

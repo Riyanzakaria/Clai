@@ -71,37 +71,64 @@ void main() {
       expect(tried2, [1]); // langsung dari pemenang, anak 0 tidak dicoba ulang
     });
 
-    test('pemenang 2 lalu semua gagal → rotasi [2,0,1] (ketiga anak tetap dicoba)', () async {
+    test('kemenangan muxed tidak lengket; override khusus-trek merotasi [2,0,1]',
+        () async {
       final l = ladder();
-      await l.run(attempt: (rung) async {
-        if (rung != 2) throw StateError('belum');
-      });
-      expect(l.stickyRung, 2);
+      const otherTrack = Track(
+          key: TrackKey('ytmusic', 'y'),
+          title: 'Lain',
+          artistNames: 'B',
+          playableRef: 'y');
+      final won = await l.run(
+          trackKey: track.key,
+          attempt: (rung) async {
+            if (rung != 2) throw StateError('belum');
+          });
+      expect(won, LoadLadder.rungMuxedUri);
+      expect(l.stickyRung, LoadLadder.rungAdaptiveProxy);
+      expect(l.effectiveRungFor(track.key), LoadLadder.rungMuxedUri);
+      expect(l.effectiveRungFor(otherTrack.key), LoadLadder.rungAdaptiveProxy);
+      l.demoteToMuxedForTrack(track.key);
+      expect(l.effectiveRungFor(track.key), LoadLadder.rungMuxedUri);
+      expect(l.effectiveRungFor(otherTrack.key), LoadLadder.rungAdaptiveProxy);
       final tried = <int>[];
       await expectLater(
-        l.run(attempt: (rung) async {
-          tried.add(rung);
-          throw StateError('semua gugur');
-        }),
+        l.run(
+            trackKey: track.key,
+            attempt: (rung) async {
+              tried.add(rung);
+              throw StateError('semua gugur');
+            }),
         throwsStateError,
       );
       expect(tried, [2, 0, 1]);
     });
 
-    test('advance memutar pemenang satu anak', () {
+    test('advance memutar proxy → URI → muxed khusus-trek lalu kembali ke proxy',
+        () {
       final l = ladder();
-      expect(l.advance(), 1);
-      expect(l.advance(), 2);
-      expect(l.advance(), 0);
+      expect(l.advance(trackKey: track.key), LoadLadder.rungAdaptiveUri);
+      expect(l.advance(trackKey: track.key), LoadLadder.rungMuxedUri);
+      expect(l.stickyRung, LoadLadder.rungAdaptiveProxy);
+      expect(l.effectiveRungFor(track.key), LoadLadder.rungMuxedUri);
+      expect(l.advance(trackKey: track.key), LoadLadder.rungAdaptiveProxy);
       expect(l.orderForAttempt(), [0, 1, 2]);
     });
 
-    test('demoteToMuxed turun langsung dari proxy/adaptif ke anak muxed', () {
+    test('demoteToMuxedForTrack hanya mendemosikan trek bersangkutan', () {
       final l = ladder();
+      const otherTrack = Track(
+          key: TrackKey('ytmusic', 'y'),
+          title: 'Lain',
+          artistNames: 'B',
+          playableRef: 'y');
       expect(l.stickyRung, LoadLadder.rungAdaptiveProxy);
-      expect(l.demoteToMuxed(), LoadLadder.rungMuxedUri);
-      expect(l.stickyRung, LoadLadder.rungMuxedUri);
-      expect(l.demoteToMuxed(), LoadLadder.rungMuxedUri);
+      expect(l.demoteToMuxedForTrack(track.key), LoadLadder.rungMuxedUri);
+      expect(l.effectiveRungFor(track.key), LoadLadder.rungMuxedUri);
+      expect(l.effectiveRungFor(otherTrack.key), LoadLadder.rungAdaptiveProxy);
+      expect(l.stickyRung, LoadLadder.rungAdaptiveProxy);
+      l.clearTrackMuxedOverride(track.key);
+      expect(l.effectiveRungFor(track.key), LoadLadder.rungAdaptiveProxy);
     });
   });
 

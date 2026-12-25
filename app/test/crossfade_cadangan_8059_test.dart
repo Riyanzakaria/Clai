@@ -8,7 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:just_audio/just_audio.dart';
 
 /// Ronde 8059 — cadangan tangga untuk Crossfade (keputusan pemilik
-/// 2026-11-13 11:27; perubahan semantik ADR-002).
+/// 2026-11-13 11:27; perubahan semantik ).
 ///
 /// Akar terbukti 2026-11-11: saat resolusi DIRECT segar BERHASIL tetapi
 /// ambil byte pemain ditolak 403 (badai jendela), mode Crossfade senyap
@@ -96,8 +96,8 @@ void main() {
       expect(installed, hasLength(1));
       expect((installed.single as UriAudioSource).uri.toString(),
           'https://contoh/muxed');
-      expect(l.stickyRung, LoadLadder.rungMuxedUri,
-          reason: 'pemenang cadangan menjadi lengket, seperti gapless');
+      expect(l.stickyRung, LoadLadder.rungAdaptiveProxy,
+          reason: 'kemenangan muxed tidak boleh lengket lintas trek');
     });
 
     test(
@@ -338,8 +338,15 @@ void main() {
       // langkah pemulihan (.timeout(stepDeadline)) — pengawasan
       // langkah milik pemulihan; target panggil dan semantik
       // honorDoor: false tidak berubah.
-      expect(body,
-          contains('await _xfPlayCurrent(cur, honorDoor: false).timeout(stepDeadline);'));
+      expect(
+        body,
+        matches(
+          RegExp(
+            r'await _xfPlayCurrent\(\s*cur,\s*honorDoor:\s*false,\s*'
+            r'autoplay:\s*resumePlayback,?\s*\)\.timeout\(stepDeadline\);',
+          ),
+        ),
+      );
     });
   });
 }

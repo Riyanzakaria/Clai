@@ -865,6 +865,9 @@ class _ClaiAppState extends ConsumerState<ClaiApp> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    DirectEngineRegistry.setAppInForeground(
+      state == AppLifecycleState.resumed || state == AppLifecycleState.inactive,
+    );
     if (state == AppLifecycleState.resumed) _pullPendingShare();
   }
 

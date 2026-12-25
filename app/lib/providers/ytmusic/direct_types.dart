@@ -157,10 +157,19 @@ class DirectResolveData {
 /// diperumum ke tingkat kualitas yang diminta: format terpakai (URL
 /// langsung atau tercipher) dengan bitrate tertinggi ≤ plafon tingkat;
 /// bila tak ada yang di bawah plafon, yang terendah di atasnya.
-DirectFormat? pickDirectFormat(List<DirectFormat> formats, StreamQuality quality) {
+DirectFormat? pickDirectFormat(
+  List<DirectFormat> formats,
+  StreamQuality quality, {
+  int? preferredItag,
+}) {
   final usable = formats.where((f) => f.directUrl != null || f.ciphered).toList()
     ..sort((a, b) => (a.bitrate ?? 0).compareTo(b.bitrate ?? 0));
   if (usable.isEmpty) return null;
+  if (preferredItag != null) {
+    for (final f in usable) {
+      if (f.itag == preferredItag) return f;
+    }
+  }
   DirectFormat? best;
   for (final f in usable) {
     if ((f.bitrate ?? 0) <= quality.maxBitrate) best = f;

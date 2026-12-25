@@ -280,6 +280,8 @@ class FakePlatform extends JustAudioPlatform {
   final Map<String, Duration> proxyWindowReopenAt = {};
   bool holdPlayFuture = false;
   bool reopenProxyOnSeek = false;
+  bool stallBufferingOnProxySeek = false;
+  bool silentIdleOnProxyRangeFailure = false;
   bool staleUpdatePositionOnError = false;
   int detectedMixedByteContainers = 0;
 
@@ -292,6 +294,8 @@ class FakePlatform extends JustAudioPlatform {
       proxyWindowReopenAt: proxyWindowReopenAt,
       holdPlayFuture: () => holdPlayFuture,
       reopenProxyOnSeek: () => reopenProxyOnSeek,
+      stallBufferingOnProxySeek: () => stallBufferingOnProxySeek,
+      silentIdleOnProxyRangeFailure: () => silentIdleOnProxyRangeFailure,
       staleUpdatePositionOnError: () => staleUpdatePositionOnError,
       onMixedContainer: () => detectedMixedByteContainers++,
     );
@@ -330,6 +334,8 @@ class FakePlayer extends AudioPlayerPlatform {
     this.proxyWindowReopenAt = const {},
     this.holdPlayFuture = _alwaysFalse,
     this.reopenProxyOnSeek = _alwaysFalse,
+    this.stallBufferingOnProxySeek = _alwaysFalse,
+    this.silentIdleOnProxyRangeFailure = _alwaysFalse,
     this.staleUpdatePositionOnError = _alwaysFalse,
     this.onMixedContainer,
   });
@@ -341,6 +347,8 @@ class FakePlayer extends AudioPlayerPlatform {
   final Map<String, Duration> proxyWindowReopenAt;
   final bool Function() holdPlayFuture;
   final bool Function() reopenProxyOnSeek;
+  final bool Function() stallBufferingOnProxySeek;
+  final bool Function() silentIdleOnProxyRangeFailure;
   final bool Function() staleUpdatePositionOnError;
   final void Function()? onMixedContainer;
   int? _loadedFirstByte;
@@ -442,6 +450,22 @@ class FakePlayer extends AudioPlayerPlatform {
     _dataCtl.add(PlayerDataMessage(playing: playing, volume: 1.0, speed: 1.0));
   }
 
+  void simulateWedgedState(
+    ProcessingStateMessage state, {
+    bool isPlaying = false,
+    Duration? at,
+  }) {
+    if (disposed || _eventCtl.isClosed) return;
+    _ticker?.cancel();
+    _ticker = null;
+    prepared = false;
+    playing = isPlaying;
+    playWhenReady = isPlaying;
+    if (at != null) position = at;
+    _emitData();
+    _emitEvent(state);
+  }
+
   /// Penyiapan anak [index]. Anak proxy disiapkan lewat GET sungguhan
   /// ke proxy just_audio; status HTTP >= 400 (resolver melempar di
   /// dalam request()) = penyiapan GAGAL → lempar StateError.
@@ -489,7 +513,11 @@ class FakePlayer extends AudioPlayerPlatform {
     return child is UriAudioSourceMessage ? Uri.tryParse(child.uri) : null;
   }
 
-  Future<void> _reopenProxyRange(Uri uri, {required int byteOffset}) async {
+  Future<void> _reopenProxyRange(
+    Uri uri, {
+    required int byteOffset,
+    bool resumeReadyOnSuccess = false,
+  }) async {
     final client = HttpClient();
     try {
       final req = await client.getUrl(uri);
@@ -500,6 +528,16 @@ class FakePlayer extends AudioPlayerPlatform {
         if (first == null && chunk.isNotEmpty) first = chunk.first;
       }
       if (res.statusCode >= 400) {
+        if (silentIdleOnProxyRangeFailure()) {
+          _triggerPostReadyFailure(
+            const PostReadyFailureSpec(
+              failAfter: Duration.zero,
+              errorCode: null,
+              errorMessage: null,
+            ),
+          );
+          return;
+        }
         _triggerPostReadyFailure(
           PostReadyFailureSpec(
             failAfter: Duration.zero,
@@ -522,6 +560,12 @@ class FakePlayer extends AudioPlayerPlatform {
                 'Source error | natif: media3=3003 (ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED), sebab=pola byte kontainer tercampur',
           ),
         );
+        return;
+      }
+      if (resumeReadyOnSuccess && !disposed) {
+        prepared = true;
+        _emitEvent(ProcessingStateMessage.ready);
+        if (playing) _ensureTicker();
       }
     } catch (e) {
       _triggerPostReadyFailure(
@@ -540,7 +584,7 @@ class FakePlayer extends AudioPlayerPlatform {
   /// gagal → idle + kode galat; menggantung → senyap selamanya.
   void _prepareAsync(int index) {
     unawaited(_prepare(index).then((_) {
-      if (disposed) return;
+      if (disposed || index != currentIndex) return;
       _emitEvent(ProcessingStateMessage.ready);
       if (playWhenReady) {
         playing = true;
@@ -548,6 +592,7 @@ class FakePlayer extends AudioPlayerPlatform {
         _ensureTicker();
       }
     }).catchError((Object e) {
+      if (disposed || index != currentIndex) return;
       bsay('  [pemain $id] penyiapan anak $index GAGAL: $e '
           '— idle + kode galat');
       prepared = false;
@@ -758,8 +803,20 @@ class FakePlayer extends AudioPlayerPlatform {
           : const Duration(milliseconds: 1);
       _readyStartedAt = DateTime.now();
     }
-    _emitEvent(ProcessingStateMessage.ready);
     final uri = _currentChildUri();
+    if (stallBufferingOnProxySeek() && _isLocalProxyUri(uri)) {
+      prepared = false;
+      _emitEvent(ProcessingStateMessage.buffering);
+      unawaited(
+        _reopenProxyRange(
+          uri!,
+          byteOffset: 1048576,
+          resumeReadyOnSuccess: true,
+        ),
+      );
+      return SeekResponse();
+    }
+    _emitEvent(ProcessingStateMessage.ready);
     if (reopenProxyOnSeek() && _isLocalProxyUri(uri)) {
       unawaited(_reopenProxyRange(uri!, byteOffset: 1048576));
     }
@@ -990,18 +1047,23 @@ class BenchWorld {
     await _server.stop();
   }
 
+  /// Jumlah sajian muxed dari server media uji.
+  int get muxedServes => _server.muxedServes;
+
   /// Pemain yang berbunyi di antara instans yang lahir sejak sesi
   /// terakhir dibuka (mengabaikan sisa sesi sebelumnya).
   bool get playingNow => platform.instances
       .skip(_instanceBase)
       .any((p) => !p.disposed && p.playing);
 
-  Future<BenchSession> openSession() async {
+  Future<BenchSession> openSession({BenchProvider? providerOverride}) async {
     _instanceBase = platform.instances.length;
     platform.postReadyFailures.clear();
     platform.proxyWindowReopenAt.clear();
     platform.holdPlayFuture = false;
     platform.reopenProxyOnSeek = false;
+    platform.stallBufferingOnProxySeek = false;
+    platform.silentIdleOnProxyRangeFailure = false;
     platform.staleUpdatePositionOnError = false;
     platform.detectedMixedByteContainers = 0;
     _server.adaptiveSeek403Rejects = 0;
@@ -1023,7 +1085,7 @@ class BenchWorld {
     );
     final db = AppDb();
     await db.openAt('${dir.path}/t.db');
-    final provider = BenchProvider(mediaPort);
+    final provider = providerOverride ?? BenchProvider(mediaPort);
     final handler = ClaiAudioHandler(
       db: db,
       provider: provider,

@@ -146,7 +146,7 @@ void main() {
       final body = bodyOf(
         handlerSrc,
         "Observability.instance.log(\n            'putar-gagal-tanpa-sumber',\n            '\"\${cur.title}\" (crossfade):",
-        'await audible.play();',
+        '_startPlaybackAsync(audible);',
       );
       expect(body.contains('final audible = _activePlayer;'), isTrue);
       expect(

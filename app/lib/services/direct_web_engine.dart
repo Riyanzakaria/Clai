@@ -111,9 +111,9 @@ class DirectWebEngineState extends State<DirectWebEngine> {
   bool _injected = false;
 
   DirectSessionResult? _session;
-  Completer<DirectSessionResult>? _sessionWaiter;
-  Completer<DirectMintResult>? _mintWaiter;
-  Completer<EjsSolveOutcome>? _ejsWaiter;
+  /// Menjaga agar seluruh waiter yang tertunda diselesaikan bersih saat timeout
+  /// atau widget dilepas sehingga pemanggilan berikutnya tidak tertolak instan.
+  final DirectEngineWaiters _waiters = DirectEngineWaiters();
   bool _ejsLoaded = false;
 
   @override
@@ -176,9 +176,7 @@ class DirectWebEngineState extends State<DirectWebEngine> {
           ],
         );
         if (ok) _session = result;
-        final w = _sessionWaiter;
-        _sessionWaiter = null;
-        if (w != null && !w.isCompleted) w.complete(result);
+        _waiters.completeSession(result);
       case 'mint':
         final ok = m['ok'] == true;
         final result = DirectMintResult(
@@ -187,9 +185,7 @@ class DirectWebEngineState extends State<DirectWebEngine> {
           mintMs: (m['mintMs'] as num?)?.toInt() ?? 0,
           errorClass: ok ? null : '${m['cls'] ?? 'galat tak dikenal'}',
         );
-        final w = _mintWaiter;
-        _mintWaiter = null;
-        if (w != null && !w.isCompleted) w.complete(result);
+        _waiters.completeMint(result);
       case 'ejs':
         // Hasil solver memuat nilai sig/n — jangan pernah dicetak.
         final ok = m['ok'] == true;
@@ -204,9 +200,7 @@ class DirectWebEngineState extends State<DirectWebEngine> {
           sigError: (m['sigError'] as String?)?.isNotEmpty == true ? m['sigError'] as String : null,
           error: ok ? null : '${m['error'] ?? 'galat solver'}',
         );
-        final w = _ejsWaiter;
-        _ejsWaiter = null;
-        if (w != null && !w.isCompleted) w.complete(result);
+        _waiters.completeEjs(result);
     }
   }
 
@@ -215,21 +209,26 @@ class DirectWebEngineState extends State<DirectWebEngine> {
   Future<DirectSessionResult> ensureSession() async {
     final existing = _session;
     if (existing != null && existing.ok) return existing;
-    if (_sessionWaiter != null) return _sessionWaiter!.future;
-    final waiter = Completer<DirectSessionResult>();
-    _sessionWaiter = waiter;
+    final inFlight = _waiters.sessionWaiter;
+    if (inFlight != null) return inFlight.future;
+    final waiter = _waiters.startSession();
     try {
-      await _ready.future.timeout(const Duration(seconds: 60));
+      await _ready.future.timeout(const Duration(seconds: 15));
       await _controller.runJavaScript('window.__claiEnsure && window.__claiEnsure()');
     } catch (e) {
-      _sessionWaiter = null;
-      return DirectSessionResult(ok: false, errors: ['webview tidak siap: $e']);
+      final fail = DirectSessionResult(ok: false, errors: ['webview tidak siap: $e']);
+      _waiters.finishSession(waiter, fail);
+      return fail;
     }
     return waiter.future.timeout(
-      const Duration(seconds: 300),
+      const Duration(seconds: 25),
       onTimeout: () {
-        _sessionWaiter = null;
-        return const DirectSessionResult(ok: false, errors: ['timeout 300 dtk menunggu sesi JS']);
+        const timeoutRes = DirectSessionResult(
+          ok: false,
+          errors: ['timeout 25 dtk menunggu sesi JS'],
+        );
+        _waiters.finishSession(waiter, timeoutRes);
+        return timeoutRes;
       },
     );
   }
@@ -239,23 +238,27 @@ class DirectWebEngineState extends State<DirectWebEngine> {
     if (_session?.ok != true) {
       return const DirectMintResult(ok: false, errorClass: 'sesi belum terbangun');
     }
-    if (_mintWaiter != null) {
+    if (_waiters.mintWaiter != null) {
       return const DirectMintResult(ok: false, errorClass: 'cetak lain sedang berjalan');
     }
-    final waiter = Completer<DirectMintResult>();
-    _mintWaiter = waiter;
+    final waiter = _waiters.startMint();
     try {
       await _controller
           .runJavaScript('window.__claiMint && window.__claiMint(${jsonEncode(videoId)})');
     } catch (e) {
-      _mintWaiter = null;
-      return DirectMintResult(ok: false, errorClass: 'panggil JS gagal: $e');
+      final fail = DirectMintResult(ok: false, errorClass: 'panggil JS gagal: $e');
+      _waiters.finishMint(waiter, fail);
+      return fail;
     }
     return waiter.future.timeout(
-      const Duration(seconds: 90),
+      const Duration(seconds: 15),
       onTimeout: () {
-        _mintWaiter = null;
-        return const DirectMintResult(ok: false, errorClass: 'timeout 90 dtk menunggu cetak token');
+        const timeoutRes = DirectMintResult(
+          ok: false,
+          errorClass: 'timeout 15 dtk menunggu cetak token',
+        );
+        _waiters.finishMint(waiter, timeoutRes);
+        return timeoutRes;
       },
     );
   }
@@ -266,13 +269,12 @@ class DirectWebEngineState extends State<DirectWebEngine> {
   /// menggantikan sesi generik di laboratorium (pemanggilan matriks
   /// berurutan). HTML hanya transit ke WebView per potongan.
   Future<DirectSessionResult> ensurePageSession(String html) async {
-    if (_sessionWaiter != null) {
+    if (_waiters.sessionWaiter != null) {
       return const DirectSessionResult(ok: false, errors: ['sesi lain sedang dibangun']);
     }
-    final waiter = Completer<DirectSessionResult>();
-    _sessionWaiter = waiter;
+    final waiter = _waiters.startSession();
     try {
-      await _ready.future.timeout(const Duration(seconds: 60));
+      await _ready.future.timeout(const Duration(seconds: 15));
       await _controller.runJavaScript('window.__claiHtmlBegin && window.__claiHtmlBegin()');
       const chunk = 200000;
       for (var i = 0; i < html.length; i += chunk) {
@@ -282,14 +284,19 @@ class DirectWebEngineState extends State<DirectWebEngine> {
       }
       await _controller.runJavaScript('window.__claiEnsurePage && window.__claiEnsurePage()');
     } catch (e) {
-      _sessionWaiter = null;
-      return DirectSessionResult(ok: false, errors: ['webview tidak siap: $e']);
+      final fail = DirectSessionResult(ok: false, errors: ['webview tidak siap: $e']);
+      _waiters.finishSession(waiter, fail);
+      return fail;
     }
     return waiter.future.timeout(
-      const Duration(seconds: 300),
+      const Duration(seconds: 25),
       onTimeout: () {
-        _sessionWaiter = null;
-        return const DirectSessionResult(ok: false, errors: ['timeout 300 dtk menunggu sesi halaman']);
+        const timeoutRes = DirectSessionResult(
+          ok: false,
+          errors: ['timeout 25 dtk menunggu sesi halaman'],
+        );
+        _waiters.finishSession(waiter, timeoutRes);
+        return timeoutRes;
       },
     );
   }
@@ -309,13 +316,12 @@ class DirectWebEngineState extends State<DirectWebEngine> {
     List<String> nChallenges = const [],
     List<String> sigChallenges = const [],
   }) async {
-    if (_ejsWaiter != null) {
+    if (_waiters.ejsWaiter != null) {
       return const EjsSolveOutcome(ok: false, error: 'solve lain sedang berjalan');
     }
-    final waiter = Completer<EjsSolveOutcome>();
-    _ejsWaiter = waiter;
+    final waiter = _waiters.startEjs();
     try {
-      await _ready.future.timeout(const Duration(seconds: 60));
+      await _ready.future.timeout(const Duration(seconds: 15));
       if (!_ejsLoaded) {
         final libSrc = await rootBundle.loadString('assets/solver/ejs_lib.min.js');
         await _controller.runJavaScript(libSrc);
@@ -325,8 +331,9 @@ class DirectWebEngineState extends State<DirectWebEngine> {
         await _controller.runJavaScript(coreSrc);
         final has = await evalSolver('(typeof window.jsc === "function") ? "yes" : "no"');
         if (has != 'yes') {
-          _ejsWaiter = null;
-          return const EjsSolveOutcome(ok: false, error: 'solver EJS tidak termuat (jsc tidak ada)');
+          const fail = EjsSolveOutcome(ok: false, error: 'solver EJS tidak termuat (jsc tidak ada)');
+          _waiters.finishEjs(waiter, fail);
+          return fail;
         }
         _ejsLoaded = true;
       }
@@ -348,14 +355,19 @@ class DirectWebEngineState extends State<DirectWebEngine> {
       await _controller
           .runJavaScript('window.__claiEjsSolve && window.__claiEjsSolve(${jsonEncode(input)})');
     } catch (e) {
-      _ejsWaiter = null;
-      return EjsSolveOutcome(ok: false, error: 'panggil JS gagal: $e');
+      final fail = EjsSolveOutcome(ok: false, error: 'panggil JS gagal: $e');
+      _waiters.finishEjs(waiter, fail);
+      return fail;
     }
     return waiter.future.timeout(
-      const Duration(seconds: 180),
+      const Duration(seconds: 15),
       onTimeout: () {
-        _ejsWaiter = null;
-        return const EjsSolveOutcome(ok: false, error: 'timeout 180 dtk menunggu solver');
+        const timeoutRes = EjsSolveOutcome(
+          ok: false,
+          error: 'timeout 15 dtk menunggu solver',
+        );
+        _waiters.finishEjs(waiter, timeoutRes);
+        return timeoutRes;
       },
     );
   }
@@ -388,7 +400,7 @@ class DirectWebEngineState extends State<DirectWebEngine> {
     List<String> sigChallenges = const [],
     String? playerKey,
   }) async {
-    if (_ejsWaiter != null) {
+    if (_waiters.ejsWaiter != null) {
       return const EjsSolveOutcome(ok: false, error: 'solve lain sedang berjalan');
     }
     var out = await _ejsSolveWorkerOnce(
@@ -397,7 +409,9 @@ class DirectWebEngineState extends State<DirectWebEngine> {
         sigChallenges: sigChallenges,
         playerKey: playerKey,
         forceFresh: false);
-    if (!out.ok) {
+    if (!out.ok &&
+        (DirectEngineRegistry.appInForeground ||
+            DirectEngineRegistry.current != null)) {
       out = await _ejsSolveWorkerOnce(
           playerJs: playerJs,
           nChallenges: nChallenges,
@@ -415,10 +429,9 @@ class DirectWebEngineState extends State<DirectWebEngine> {
     required String? playerKey,
     required bool forceFresh,
   }) async {
-    final waiter = Completer<EjsSolveOutcome>();
-    _ejsWaiter = waiter;
+    final waiter = _waiters.startEjs();
     try {
-      await _ready.future.timeout(const Duration(seconds: 60));
+      await _ready.future.timeout(const Duration(seconds: 15));
       if (!_ejsAssetsSet) {
         final lib = await rootBundle.loadString('assets/solver/ejs_lib.min.js');
         final core = await rootBundle.loadString('assets/solver/ejs_core.min.js');
@@ -451,14 +464,19 @@ class DirectWebEngineState extends State<DirectWebEngine> {
       await _controller.runJavaScript(
           'window.__claiEjsSolveWorkerKeep && window.__claiEjsSolveWorkerKeep(${jsonEncode(input)})');
     } catch (e) {
-      if (identical(_ejsWaiter, waiter)) _ejsWaiter = null;
-      return EjsSolveOutcome(ok: false, error: 'panggil JS gagal: $e');
+      final fail = EjsSolveOutcome(ok: false, error: 'panggil JS gagal: $e');
+      _waiters.finishEjs(waiter, fail);
+      return fail;
     }
     final out = await waiter.future.timeout(
-      const Duration(seconds: 60),
+      const Duration(seconds: 15),
       onTimeout: () {
-        if (identical(_ejsWaiter, waiter)) _ejsWaiter = null;
-        return const EjsSolveOutcome(ok: false, error: 'timeout 60 dtk menunggu solver (worker)');
+        const timeoutRes = EjsSolveOutcome(
+          ok: false,
+          error: 'timeout 15 dtk menunggu solver (worker)',
+        );
+        _waiters.finishEjs(waiter, timeoutRes);
+        return timeoutRes;
       },
     );
     if (out.ok) {
@@ -479,10 +497,10 @@ class DirectWebEngineState extends State<DirectWebEngine> {
   /// player JS resmi yang diambil segar). Skrip dan hasil HANYA hidup di
   /// memori; pemanggil dilarang mencatat nilai sig/n apa pun.
   Future<String?> evalSolver(String script) async {
-    await _ready.future.timeout(const Duration(seconds: 60));
+    await _ready.future.timeout(const Duration(seconds: 15));
     final r = await _controller
         .runJavaScriptReturningResult(script)
-        .timeout(const Duration(seconds: 60));
+        .timeout(const Duration(seconds: 15));
     if (r is String) {
       // Di Android hasil string JS dibungkus JSON (terkutip) — urai 1 lapis.
       final t = r.trim();
@@ -497,8 +515,12 @@ class DirectWebEngineState extends State<DirectWebEngine> {
     return r.toString();
   }
 
+  void cancelPendingWaiters({String reason = 'mesin WebView dilepas'}) =>
+      _waiters.cancelPendingWaiters(reason: reason);
+
   @override
   void dispose() {
+    cancelPendingWaiters();
     DirectEngineRegistry._detach(this);
     super.dispose();
   }
@@ -523,6 +545,18 @@ class DirectEngineRegistry {
   static final Set<DirectWebEngineState> _attached = {};
   static Completer<DirectWebEngineState?>? _waiter;
   static void Function()? _mountRequest;
+  static bool _appInForeground = true;
+
+  static bool get appInForeground => _appInForeground;
+
+  static void setAppInForeground(bool inForeground) {
+    _appInForeground = inForeground;
+    if (!inForeground) {
+      final w = _waiter;
+      _waiter = null;
+      if (w != null && !w.isCompleted) w.complete(null);
+    }
+  }
 
   static DirectWebEngineState? get current =>
       _attached.isEmpty ? null : _attached.last;
@@ -543,21 +577,85 @@ class DirectEngineRegistry {
       _mountRequest = request;
 
   /// Mesin yang terpasang sekarang; bila belum ada, minta host memasangnya
-  /// lalu tunggu paling lama [timeout]. Null = tidak tersedia.
+  /// lalu tunggu paling lama [timeout]. Null = tidak tersedia atau di latar.
   static Future<DirectWebEngineState?> obtain({
     Duration timeout = const Duration(seconds: 8),
   }) async {
     final cur = current;
     if (cur != null) return cur;
+    if (!_appInForeground) return null;
     _mountRequest?.call();
     final after = current;
     if (after != null) return after;
     final w = _waiter ??= Completer<DirectWebEngineState?>();
     try {
-      return await w.future.timeout(timeout, onTimeout: () => null);
+      return await w.future.timeout(
+        timeout,
+        onTimeout: () {
+          if (!w.isCompleted) w.complete(null);
+          return null;
+        },
+      );
     } finally {
       if (identical(_waiter, w)) _waiter = null;
     }
+  }
+}
+
+/// Koordinator murni waiter sesi/cetak/solver agar timeout dan dispose selalu
+/// menyelesaikan Future tertunda dengan `ok: false` dan mengosongkan slot.
+class DirectEngineWaiters {
+  Completer<DirectSessionResult>? sessionWaiter;
+  Completer<DirectMintResult>? mintWaiter;
+  Completer<EjsSolveOutcome>? ejsWaiter;
+
+  Completer<DirectSessionResult> startSession() =>
+      sessionWaiter = Completer<DirectSessionResult>();
+
+  Completer<DirectMintResult> startMint() =>
+      mintWaiter = Completer<DirectMintResult>();
+
+  Completer<EjsSolveOutcome> startEjs() =>
+      ejsWaiter = Completer<EjsSolveOutcome>();
+
+  void completeSession(DirectSessionResult result) {
+    final w = sessionWaiter;
+    sessionWaiter = null;
+    if (w != null && !w.isCompleted) w.complete(result);
+  }
+
+  void finishSession(
+      Completer<DirectSessionResult> waiter, DirectSessionResult result) {
+    if (identical(sessionWaiter, waiter)) sessionWaiter = null;
+    if (!waiter.isCompleted) waiter.complete(result);
+  }
+
+  void completeMint(DirectMintResult result) {
+    final w = mintWaiter;
+    mintWaiter = null;
+    if (w != null && !w.isCompleted) w.complete(result);
+  }
+
+  void finishMint(Completer<DirectMintResult> waiter, DirectMintResult result) {
+    if (identical(mintWaiter, waiter)) mintWaiter = null;
+    if (!waiter.isCompleted) waiter.complete(result);
+  }
+
+  void completeEjs(EjsSolveOutcome result) {
+    final w = ejsWaiter;
+    ejsWaiter = null;
+    if (w != null && !w.isCompleted) w.complete(result);
+  }
+
+  void finishEjs(Completer<EjsSolveOutcome> waiter, EjsSolveOutcome result) {
+    if (identical(ejsWaiter, waiter)) ejsWaiter = null;
+    if (!waiter.isCompleted) waiter.complete(result);
+  }
+
+  void cancelPendingWaiters({String reason = 'mesin WebView dilepas'}) {
+    completeSession(DirectSessionResult(ok: false, errors: [reason]));
+    completeMint(DirectMintResult(ok: false, errorClass: reason));
+    completeEjs(EjsSolveOutcome(ok: false, error: reason));
   }
 }
 

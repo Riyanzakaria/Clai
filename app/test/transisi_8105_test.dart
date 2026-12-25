@@ -341,9 +341,18 @@ void main() {
         'Future<void> _recoverFromPlayerError(Object e) async {',
         'Future<void> onTaskRemoved() async {',
       );
+      final helperBody = bodyOf(
+        handlerSrc,
+        'Future<({bool done, int recoveryGen})> _tryGaplessSameTrackRebuild(',
+        'Future<void> _recoverFromPlayerError(Object e) async {',
+      );
       final hits = 'unawaited(reassertVisualizer());'.allMatches(body).length;
-      expect(hits, 3,
-          reason: 'cabang crossfade + 2 situs gapless (coba-ulang & naik tangga)');
+      expect(hits, 1,
+          reason: 'cabang crossfade menegaskan ulang visualizer inline');
+      expect(helperBody, contains('unawaited(reassertVisualizer());'),
+          reason: 'helper rebuild gapless menegaskan ulang visualizer');
+      expect('_tryGaplessSameTrackRebuild('.allMatches(body).length, 2,
+          reason: 'dua cabang gapless memanggil helper tersebut');
     });
   });
 
@@ -415,7 +424,7 @@ void main() {
         'Future<void> _xfSwapToPreloaded(Track next) async {',
         'Future<void> _xfUsePreloadedOrPlay(Track next) async {',
       );
-      expect(body.contains('await incoming.play();'), isTrue);
+      expect(body.contains('_startPlaybackAsync(incoming);'), isTrue);
       expect(body.contains('await outgoing.pause();'), isTrue);
       expect(body.contains('_xfActiveB = !_xfActiveB;'), isTrue);
       expect(body.contains('_xfPreloaded = null;'), isTrue);

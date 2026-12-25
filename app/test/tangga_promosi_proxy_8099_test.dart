@@ -82,30 +82,39 @@ void main() {
           contains('proxy'));
     });
 
-    test('rotasi dari lengket muxed: [muxed, proxy, adaptif URI]', () async {
+    test('kemenangan muxed tidak lengket; rotasi dari demosi muxed khusus-trek: [muxed, proxy, URI]',
+        () async {
       final l = ladder();
-      // Paksa lengket ke muxed: kedua anak adaptif gugur.
-      await l.run(attempt: (rung) async {
-        if (rung != LoadLadder.rungMuxedUri) {
-          throw StateError('adaptif gugur');
-        }
-      });
-      expect(l.stickyRung, LoadLadder.rungMuxedUri);
-      expect(l.orderForAttempt(), [
+      final won = await l.run(
+          trackKey: track.key,
+          attempt: (rung) async {
+            if (rung != LoadLadder.rungMuxedUri) {
+              throw StateError('adaptif gugur');
+            }
+          });
+      expect(won, LoadLadder.rungMuxedUri);
+      expect(l.stickyRung, LoadLadder.rungAdaptiveProxy);
+      l.demoteToMuxedForTrack(track.key);
+      expect(l.effectiveRungFor(track.key), LoadLadder.rungMuxedUri);
+      expect(l.orderForAttempt(track.key), [
         LoadLadder.rungMuxedUri,
         LoadLadder.rungAdaptiveProxy,
         LoadLadder.rungAdaptiveUri,
       ]);
     });
 
-    test('advance bergerak searah prioritas baru & resetSticky ke proxy',
+    test('advance bergerak ke URI lalu muxed khusus-trek & resetSticky ke proxy',
         () async {
       final l = ladder();
-      expect(l.advance(), LoadLadder.rungAdaptiveUri);
-      expect(l.advance(), LoadLadder.rungMuxedUri);
-      expect(l.advance(), LoadLadder.rungAdaptiveProxy);
+      expect(l.advance(trackKey: track.key), LoadLadder.rungAdaptiveUri);
+      expect(l.advance(trackKey: track.key), LoadLadder.rungMuxedUri);
+      expect(l.effectiveRungFor(track.key), LoadLadder.rungMuxedUri);
+      expect(l.stickyRung, LoadLadder.rungAdaptiveProxy);
+      expect(l.advance(trackKey: track.key), LoadLadder.rungAdaptiveProxy);
+      l.demoteToMuxedForTrack(track.key);
       l.resetSticky();
       expect(l.stickyRung, LoadLadder.rungAdaptiveProxy);
+      expect(l.effectiveRungFor(track.key), LoadLadder.rungAdaptiveProxy);
     });
   });
 

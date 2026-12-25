@@ -87,16 +87,16 @@ bool directCauseProvesNetwork(DirectFailCause cause) => switch (cause) {
       DirectFailCause.noFormat ||
       DirectFailCause.disabled ||
       DirectFailCause.demoted ||
-      DirectFailCause.excluded =>
+      DirectFailCause.excluded ||
+      DirectFailCause.engine ||
+      DirectFailCause.session ||
+      DirectFailCause.solver ||
+      DirectFailCause.minter =>
         false,
       DirectFailCause.context ||
-      DirectFailCause.session ||
       DirectFailCause.resolution ||
-      DirectFailCause.solver ||
-      DirectFailCause.minter ||
       DirectFailCause.rejected ||
       DirectFailCause.timeout ||
-      DirectFailCause.engine ||
       DirectFailCause.unknown =>
         true,
     };
@@ -135,6 +135,28 @@ class DirectPathStats {
 String _clip(String s) {
   final oneLine = s.replaceAll('\n', ' ');
   return oneLine.length <= 160 ? oneLine : '${oneLine.substring(0, 160)}…';
+}
+
+/// Paksa penerima [Future] memiliki tipe runtime [T] sebelum `.timeout`,
+/// agar callback yang melempar (`Future<Never>`) tidak menolak `onTimeout`.
+Future<T> _withTimeout<T>(
+  Future<T> future,
+  Duration limit,
+  T Function() onTimeout,
+) =>
+    Future<T>.value(future).timeout(limit, onTimeout: onTimeout);
+
+class _InFlightEntry {
+  final List<bool Function()?> callers = [];
+  late final Future<StreamInfo?> future;
+
+  bool get anyWanted {
+    if (callers.isEmpty) return true;
+    for (final w in callers) {
+      if (w == null || w()) return true;
+    }
+    return false;
+  }
 }
 
 class _AttemptOutcome {
@@ -219,7 +241,7 @@ class DirectStreamService {
   /// pemanasan antrean) BERBAGI satu percobaan, bukan menumpuk antrean
   /// berseri — pelajaran emulator Tahap 3: badai prefetch autoplay
   /// menumpuk backlog ±9 menit dan trek yang sama teresolusi 8×.
-  final Map<String, Future<StreamInfo?>> _inFlight = {};
+  final Map<String, _InFlightEntry> _inFlight = {};
 
   DirectStreamService({
     required DirectWatchFetcher fetchWatchContext,
@@ -278,29 +300,121 @@ class DirectStreamService {
 
   // ----- API publik -----
 
+  /// Apakah sesi minter BotGuard sudah hangat dan belum kedaluwarsa.
+  /// Dipakai pemanggil untuk membedakan cold-start WebView (butuh 8–15 dtk
+  /// di emulator) dari resolusi hangat agar jalur putar awal tidak
+  /// tersandera melampaui ambang watchdog ().
+  bool get hasWarmSession {
+    final s = _session;
+    final born = _sessionBornAt;
+    if (_sessionStale || s == null || !s.ok || born == null) return false;
+    final ttl = (s.ttlSecs ?? 43200) - _sessionSafetyMarginSecs;
+    return _now().difference(born).inSeconds < ttl;
+  }
+
+  /// Drop in-memory resolved direct URLs for [key] across all qualities.
+  void clearCacheFor(TrackKey key) {
+    final prefix = '$key|';
+    _memoryCache.removeWhere((cacheKey, _) => cacheKey.startsWith(prefix));
+  }
+
   /// Satu percobaan resolusi DIRECT untuk [track] pada [quality].
   /// StreamInfo keberhasilan (berpasangan UA jalur), atau null dengan
   /// sebab tercatat di [stats]/log. Melempar HANYA [DirectSuperseded]:
-  /// bila [stillWanted] diberikan dan mengembalikan false pada saat
-  /// percobaan mencapai kepala antrean rantai berseri, percobaan dibuang
-  /// sebelum menyentuh jahitan apa pun (Ronde 8054 — ketukan usang tidak
-  /// boleh mengeksekusi resolusi penuh di depan ketukan terbaru).
-  /// Pemanggil serentak untuk (trek, kualitas) yang sama berbagi satu
-  /// percobaan; [stillWanted] milik pemanggil PERTAMA yang berlaku.
+  /// bila semua pemanggil yang berbagi percobaan mengembalikan false
+  /// untuk [stillWanted] saat percobaan mencapai kepala antrean rantai
+  /// berseri, percobaan dibuang sebelum menyentuh jahitan apa pun
+  /// (Ronde 8054). [forceFresh] tidak pernah bergabung dengan percobaan
+  /// non-segar yang sedang berjalan.
+  ///
+  /// Bila [callerBudget] diberikan (), pemanggil hanya menunggu
+  /// paling lama [callerBudget] sebelum dilepas dengan `null` agar bisa
+  /// langsung jatuh ke rantai warisan tanpa memblokir watchdog 6 dtk.
+  /// Pemanasan sesi di latar tetap berjalan hingga tuntas tanpa dianggap
+  /// kegagalan kesehatan jalur (tidak memicu demosi maupun cap jaringan).
   Future<StreamInfo?> tryResolve(Track track, StreamQuality quality,
-      {bool Function()? stillWanted, bool forceFresh = false}) {
+      {bool Function()? stillWanted,
+      bool forceFresh = false,
+      Duration? callerBudget,
+      int? preferredItag}) {
     final key = '${track.key}|${quality.name}';
-    final running = _inFlight[key];
-    if (running != null) return running;
-    final fut = _resolvePipeline(track, quality, key,
-        stillWanted: stillWanted, forceFresh: forceFresh);
-    _inFlight[key] = fut;
-    return fut;
+    if (!forceFresh) {
+      final running = _inFlight[key];
+      if (running != null) {
+        running.callers.add(stillWanted);
+        return callerBudget == null
+            ? running.future
+            : _raceCallerBudget(running.future, callerBudget, track);
+      }
+      // : saat pemanasan dingin (cold start) sudah sedang berjalan
+      // untuk trek lain, jangan antrekan trek baru di belakang kunci
+      // _serialized (mencegah antrean beruntun macet 6 dtk). Biarkan
+      // pemanggil langsung jatuh ke rantai warisan sambil pemanasan latar
+      // menuntaskan sesi untuk trek berikutnya.
+      if (callerBudget != null && !hasWarmSession && _inFlight.isNotEmpty) {
+        _event(
+          'direct-lepas-tunggu',
+          'pemanasan dingin sedang berjalan · "${track.title}"',
+        );
+        return Future<StreamInfo?>.value(null);
+      }
+    }
+    final entry = _InFlightEntry()..callers.add(stillWanted);
+    final fut = _resolvePipeline(
+      track,
+      quality,
+      key,
+      stillWanted: () => entry.anyWanted,
+      forceFresh: forceFresh,
+      preferredItag: preferredItag,
+      entry: entry,
+    );
+    entry.future = fut;
+    if (!forceFresh) _inFlight[key] = entry;
+    return callerBudget == null
+        ? fut
+        : _raceCallerBudget(fut, callerBudget, track);
+  }
+
+  /// Balap [fut] terhadap [budget] pemanggil tanpa membatalkan pemanasan
+  /// latar dan tanpa membiarkan galat asinkron (seperti [DirectSuperseded])
+  /// tak tertangkap setelah pemanggil dilepas.
+  Future<StreamInfo?> _raceCallerBudget(
+    Future<StreamInfo?> fut,
+    Duration budget,
+    Track track,
+  ) {
+    final completer = Completer<StreamInfo?>();
+    final timer = Timer(budget, () {
+      if (!completer.isCompleted) {
+        _event(
+          'direct-lepas-tunggu',
+          'batas tunggu ${budget.inMilliseconds} mdtk · sesi=${hasWarmSession ? "hangat" : "dingin"} · "${track.title}"',
+        );
+        completer.complete(null);
+      }
+    });
+    fut.then(
+      (value) {
+        timer.cancel();
+        if (!completer.isCompleted) completer.complete(value);
+      },
+      onError: (Object error, StackTrace stack) {
+        timer.cancel();
+        if (!completer.isCompleted) {
+          completer.completeError(error, stack);
+        }
+      },
+    );
+    return completer.future;
   }
 
   Future<StreamInfo?> _resolvePipeline(
       Track track, StreamQuality quality, String key,
-      {bool Function()? stillWanted, bool forceFresh = false}) async {
+      {bool Function()? stillWanted,
+      bool forceFresh = false,
+      int? preferredItag,
+      _InFlightEntry? entry}) async {
     try {
       try {
         if (!await _readEnabled()) {
@@ -353,7 +467,12 @@ class DirectStreamService {
           throw const DirectSuperseded();
         }
         final esw = Stopwatch()..start();
-        outcome = await _gateThenAttempt(track, quality);
+        outcome = await _gateThenAttempt(
+          track,
+          quality,
+          stillWanted: stillWanted,
+          preferredItag: preferredItag,
+        );
         execMs = esw.elapsedMilliseconds;
       });
       final o = outcome!;
@@ -368,13 +487,20 @@ class DirectStreamService {
       _recordFailure(track, o.cause ?? DirectFailCause.unknown, debug: o.debug);
       return null;
     } finally {
-      _inFlight.remove(key);
+      if (entry != null && identical(_inFlight[key], entry)) {
+        _inFlight.remove(key);
+      }
     }
   }
 
   /// Pemeriksaan gerbang pada saat eksekusi + satu percobaan penuh
   /// dengan anggaran waktu keras.
-  Future<_AttemptOutcome> _gateThenAttempt(Track track, StreamQuality quality) async {
+  Future<_AttemptOutcome> _gateThenAttempt(
+    Track track,
+    StreamQuality quality, {
+    bool Function()? stillWanted,
+    int? preferredItag,
+  }) async {
     try {
       if (!await _readEnabled()) {
         return const _AttemptOutcome.skip(DirectFailCause.disabled);
@@ -388,8 +514,16 @@ class DirectStreamService {
       return const _AttemptOutcome.skip(DirectFailCause.excluded);
     }
     _lastAttemptSteps = null;
-    final o = await _attempt(track, quality).timeout(_totalBudget,
-        onTimeout: () => const _AttemptOutcome.fail(DirectFailCause.timeout));
+    final o = await _withTimeout(
+      _attempt(
+        track,
+        quality,
+        stillWanted: stillWanted,
+        preferredItag: preferredItag,
+      ),
+      _totalBudget,
+      () => const _AttemptOutcome.fail(DirectFailCause.timeout),
+    );
     _lastAttemptSteps = _stepsSummary();
     return o;
   }
@@ -432,6 +566,14 @@ class DirectStreamService {
     } catch (_) {/* tidak bersuara */}
   }
 
+  /// Cabut pengecualian 5 menit untuk [key] saat pemulihan/perintah ulang
+  /// eksplisit agar trek tidak terjebak di fallback InnerTube di latar.
+  void clearTrackExclusion(TrackKey key) {
+    final k = key.toString();
+    _trackExclusions.remove(k);
+    _trackSuspects.remove(k);
+  }
+
   /// Segarkan sesi minter secara manual (Diagnostik / pemulihan).
   void invalidateSession() {
     _sessionStale = true;
@@ -469,15 +611,28 @@ class DirectStreamService {
     return parts.join(' · ');
   }
 
-  Future<_AttemptOutcome> _attempt(Track track, StreamQuality quality) async {
+  void _checkWanted(bool Function()? stillWanted) {
+    if (stillWanted != null && !stillWanted()) {
+      throw const DirectSuperseded();
+    }
+  }
+
+  Future<_AttemptOutcome> _attempt(
+    Track track,
+    StreamQuality quality, {
+    bool Function()? stillWanted,
+    int? preferredItag,
+  }) async {
     var step = 'konteks';
     _stepMarks.clear();
     _attemptSw = Stopwatch()..start();
     _stepMarks['konteks'] = 0;
     try {
+      _checkWanted(stillWanted);
       final suspect = _trackSuspects.containsKey(track.key.toString());
       if (suspect) _sessionStale = true; // segarkan sesi satu kali untuk tersangka
       final ctx = await _contextFor(track.playableRef);
+      _checkWanted(stillWanted);
       if (ctx == null || ctx.visitorData == null || ctx.signatureTimestamp == null) {
         return _AttemptOutcome.fail(DirectFailCause.context,
             debug: ctx?.error ?? 'kolom visitorData/sts kosong di halaman watch');
@@ -485,6 +640,7 @@ class DirectStreamService {
       step = 'sesi-minter';
       _markStep('sesi');
       var session = await _sessionFor(ctx);
+      _checkWanted(stillWanted);
       if (session == null || !session.ok) {
         return _AttemptOutcome.fail(DirectFailCause.session,
             debug: session == null
@@ -497,21 +653,38 @@ class DirectStreamService {
       // player terikat visitorData sesi bila tak ada format terpakai.
       step = 'resolusi';
       _markStep('resolusi');
-      var res = await _resolveFormats(track,
-          visitorData: ctx.visitorData, signatureTimestamp: ctx.signatureTimestamp);
+      var res = await _withTimeout(
+        _resolveFormats(
+          track,
+          visitorData: ctx.visitorData,
+          signatureTimestamp: ctx.signatureTimestamp,
+        ),
+        const Duration(seconds: 15),
+        () => const DirectResolveData(error: 'timeout resolusi format 15 dtk'),
+      );
+      _checkWanted(stillWanted);
       if (res.error != null) {
         return _AttemptOutcome.fail(DirectFailCause.resolution, debug: res.error);
       }
-      var pick = pickDirectFormat(res.formats, quality);
+      var pick = pickDirectFormat(res.formats, quality, preferredItag: preferredItag);
       if (pick == null && session.visitorToken != null) {
-        res = await _resolveFormats(track,
+        res = await _withTimeout(
+          _resolveFormats(
+            track,
             visitorData: ctx.visitorData,
             signatureTimestamp: ctx.signatureTimestamp,
-            playerPoToken: session.visitorToken);
+            playerPoToken: session.visitorToken,
+          ),
+          const Duration(seconds: 15),
+          () => const DirectResolveData(
+            error: 'timeout resolusi format 15 dtk',
+          ),
+        );
+        _checkWanted(stillWanted);
         if (res.error != null) {
           return _AttemptOutcome.fail(DirectFailCause.resolution, debug: res.error);
         }
-        pick = pickDirectFormat(res.formats, quality);
+        pick = pickDirectFormat(res.formats, quality, preferredItag: preferredItag);
       }
       if (pick == null) {
         return const _AttemptOutcome.fail(DirectFailCause.noFormat,
@@ -525,6 +698,7 @@ class DirectStreamService {
       if (pick.ciphered) {
         final solved = await _solveChallenges(ctx,
             sigChallenge: pick.cipherS!, baseUrl: pick.cipherBaseUrl!);
+        _checkWanted(stillWanted);
         if (solved == null) {
           return _AttemptOutcome.fail(DirectFailCause.solver, debug: _lastSolveError);
         }
@@ -537,6 +711,7 @@ class DirectStreamService {
           final rawN = Uri.parse(url).queryParameters['n'];
           if (rawN != null) {
             final solvedN = await _solveNOnly(ctx, rawN);
+            _checkWanted(stillWanted);
             if (solvedN == null) {
               return _AttemptOutcome.fail(DirectFailCause.solver, debug: _lastSolveError);
             }
@@ -551,14 +726,17 @@ class DirectStreamService {
       step = 'cetak-token';
       _markStep('cetak');
       var mint = await _mint(track.playableRef);
+      _checkWanted(stillWanted);
       if (!mint.ok) {
         _sessionStale = true;
         _event('direct-sesi-segar', 'sesi minter disegarkan · sebab cetak gagal');
         session = await _sessionFor(ctx, forceRebuild: true);
+        _checkWanted(stillWanted);
         if (session == null || !session.ok) {
           return _AttemptOutcome.fail(DirectFailCause.minter, debug: mint.errorClass);
         }
         mint = await _mint(track.playableRef);
+        _checkWanted(stillWanted);
         if (!mint.ok) {
           return _AttemptOutcome.fail(DirectFailCause.minter, debug: mint.errorClass);
         }
@@ -590,6 +768,8 @@ class DirectStreamService {
       stats.lastBitrate = pick.bitrate;
       stats.lastContentLength = pick.contentLength;
       return _AttemptOutcome.ok(info);
+    } on DirectSuperseded {
+      rethrow;
     } catch (e) {
       return _AttemptOutcome.fail(DirectFailCause.unknown,
           debug: 'langkah=$step · ${_clip('$e')}');
@@ -602,7 +782,14 @@ class DirectStreamService {
     final ctx = _context;
     final at = _contextAt;
     if (ctx != null && at != null && _now().difference(at) < _contextTtl) return ctx;
-    final fresh = await _fetchWatch(videoId);
+    final fresh = await _withTimeout(
+      _fetchWatch(videoId),
+      const Duration(seconds: 15),
+      () => const WatchPageData(
+        source: 'timeout',
+        error: 'timeout konteks watch 15 dtk',
+      ),
+    );
     if (fresh.error != null || fresh.html == null) return null;
     _context = fresh;
     _contextAt = _now();
@@ -621,7 +808,14 @@ class DirectStreamService {
     }
     final html = ctx.html;
     if (html == null) return null;
-    final built = await _buildSession(html);
+    final built = await _withTimeout(
+      _buildSession(html),
+      const Duration(seconds: 25),
+      () => const DirectSessionResult(
+        ok: false,
+        errors: ['timeout sesi 25 dtk'],
+      ),
+    );
     if (built.ok) {
       _session = built;
       _sessionBornAt = _now();
@@ -630,10 +824,11 @@ class DirectStreamService {
     return built;
   }
 
-  Future<DirectMintResult> _mint(String videoId) =>
-      _mintToken(videoId).timeout(const Duration(seconds: 20),
-          onTimeout: () =>
-              const DirectMintResult(ok: false, errorClass: 'lewat waktu cetak'));
+  Future<DirectMintResult> _mint(String videoId) => _withTimeout(
+        _mintToken(videoId),
+        const Duration(seconds: 20),
+        () => const DirectMintResult(ok: false, errorClass: 'lewat waktu cetak'),
+      );
 
   /// Solve sig+n untuk format tercipher — hasil ter-cache per
   /// (jsUrl, tantangan); solver gagal = jalur gagal (sebab solver).
@@ -659,13 +854,16 @@ class DirectStreamService {
       }
     }
     if (needSolve) {
-      final out = await _solve(
-        playerJs: js,
-        nChallenges: [if (rawN != null && solvedN == null) rawN],
-        sigChallenges: [if (cachedSig == null) sigChallenge],
-        playerKey: ctx.jsUrl,
-      ).timeout(const Duration(seconds: 35),
-          onTimeout: () => const EjsSolveOutcome(ok: false, error: 'lewat waktu solver'));
+      final out = await _withTimeout(
+        _solve(
+          playerJs: js,
+          nChallenges: [if (rawN != null && solvedN == null) rawN],
+          sigChallenges: [if (cachedSig == null) sigChallenge],
+          playerKey: ctx.jsUrl,
+        ),
+        const Duration(seconds: 35),
+        () => const EjsSolveOutcome(ok: false, error: 'lewat waktu solver'),
+      );
       if (!out.ok) {
         _lastSolveError = out.error ?? 'solver tidak ok';
         return null;
@@ -697,9 +895,11 @@ class DirectStreamService {
       _lastSolveError = 'js player tidak terambil';
       return null;
     }
-    final out = await _solve(playerJs: js, nChallenges: [rawN], playerKey: ctx.jsUrl).timeout(
-        const Duration(seconds: 35),
-        onTimeout: () => const EjsSolveOutcome(ok: false, error: 'lewat waktu solver'));
+    final out = await _withTimeout(
+      _solve(playerJs: js, nChallenges: [rawN], playerKey: ctx.jsUrl),
+      const Duration(seconds: 35),
+      () => const EjsSolveOutcome(ok: false, error: 'lewat waktu solver'),
+    );
     if (!out.ok || out.nError != null) {
       _lastSolveError = out.error ?? out.nError ?? 'solver tidak ok';
       return null;

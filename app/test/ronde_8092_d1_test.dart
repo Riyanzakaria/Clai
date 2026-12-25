@@ -92,18 +92,16 @@ void main() {
 
     test('gugur total di tangga menandai jangkar; berhasil membersihkan',
         () {
-      // Sejak perbaikan Item A (KTR-027 lanjutan): penanda jangkar
-      // kini ditulis EMPAT kali — di kedua cabang bangun, penanda
-      // ditulis baik oleh tangkap galat (bangun melempar) maupun
-      // oleh jalur false-tanpa-lemparan (bangun tersisih di titik
-      // komit), karena keduanya adalah kegagalan bangun jangkar
-      // yang sama dan episode harus jatuh ke penghitungan, bukan
-      // mencoba membangun jangkar yang sama lagi.
-      expect(count(badan, '_anchorBuildFailedKeys.add(attemptKey);'), 4,
-          reason: 'kedua tangkap galat bangun + kedua jalur false '
-              'tanpa lemparan menandai');
-      expect(count(badan, '_anchorBuildFailedKeys.remove(attemptKey);'), 2,
-          reason: 'kedua bangun berhasil membersihkan penanda');
+      final helper = bodyBetween(
+        '_tryGaplessSameTrackRebuild({',
+        'Future<void> _recoverFromPlayerError(Object e) async',
+      );
+      expect(count(badan, 'await _tryGaplessSameTrackRebuild('), 2,
+          reason: 'kedua cabang bangun gapless memakai helper bersama');
+      expect(count(helper, '_anchorBuildFailedKeys.add(attemptKey);'), 2,
+          reason: 'tangkap galat bangun + jalur false tanpa lemparan menandai');
+      expect(count(helper, '_anchorBuildFailedKeys.remove(attemptKey);'), 1,
+          reason: 'bangun berhasil membersihkan penanda');
     });
 
     test('batas maks satu bangun-jangkar per episode: jangkar beracun '
@@ -120,10 +118,12 @@ void main() {
     });
 
     test('penanda dibersihkan saat trek benar-benar berganti', () {
-      expect(
-        src,
-        contains('_anchorBuildFailedKeys.remove(t.key.toString());'),
+      final onIdx = bodyBetween(
+        'void _onIndexChanged(int sourceIndex) {',
+        'void _syncEngineToCore(int fullIndex',
       );
+      expect(count(onIdx, 'final targetKeyStr = t.key.toString();'), 2);
+      expect(count(onIdx, '_anchorBuildFailedKeys.remove(targetKeyStr);'), 2);
     });
   });
 
@@ -212,8 +212,8 @@ void main() {
         'Future<void> _forceAdvanceAfterLoadingEscalation() async',
         'Future<void> _onPlayerError(Object e) async',
       );
-      expect(force, contains('await skipToNext();'),
-          reason: 'mesin lewati yang ada — ujung antrean/repeat sama');
+      expect(force, contains('await _xfSkipNext(stepDeadline: _recoveryStepDeadline);'),
+          reason: 'eskalasi crossfade memakai jalur pemulihan (bukan skipToNext publik)');
       expect(force, contains('_loadingWatchdog.reset();'));
       expect(force, contains('_urlAttempts.remove(k);'),
           reason: 'penghitung episode trek lama direset');

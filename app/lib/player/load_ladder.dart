@@ -157,14 +157,33 @@ class LoadLadder {
   /// sini — jalurnya mencatat sendiri.
   final void Function(int fromRung)? onRecoveredToAdaptive;
 
-  /// Ronde 8097: laporan format SAJIAN anak proxy — diteruskan ke
-  /// setiap [ResolvingAudioSource] yang dibangun tangga ini. Anak
-  /// proxy menentukan formatnya saat menyajikan byte, bukan saat
-  /// dibangun; laporan ini adalah kebenaran saji yang dipakai
-  /// penanda kualitas untuk mengikat label ke anak yang berbunyi.
+  /// Laporan format SAJIAN anak proxy — diteruskan ke setiap [ResolvingAudioSource].
   final void Function(Track track, StreamInfo info)? onProxyServing;
 
+  /// Laporan kegagalan jendela proxy (status HTTP atau galat transport)
+  /// agar pemulihan membedakan penolakan tepi dari macet jaringan.
+  final void Function(
+      Track track, int? statusCode, bool isTransportError, int reqStart)?
+      onProxyWindowFailure;
+
+  /// Penyegaran URL adaptif segar untuk anak proxy saat rentang tengah kena 403/410.
+  final Future<StreamInfo?> Function(Track track)? refreshAdaptive;
+
+  /// Varian penyegaran bertarget info gagal () agar itag lama dipertahankan.
+  final Future<StreamInfo?> Function(Track track, StreamInfo failedInfo)?
+      refreshAdaptiveFor;
+
+  /// Laporan keberhasilan penyegaran URL adaptif di dalam anak proxy.
+  final void Function(Track track, StreamInfo fresh, int reqStart, int statusCode)?
+      onProxyRefreshed;
+
   int _sticky = rungAdaptiveProxy;
+  TrackKey? _muxedTrackKey;
+
+  /// Kunci trek yang sudah terbukti tidak memiliki aliran muxed (itag 18)
+  /// pada sesi ini — mencegah jalur maju/rotasi mana pun memilih anak
+  /// muxed hantu berulang kali.
+  final Set<TrackKey> _muxedUnavailableTrackKeys = {};
 
   /// Ronde 8093: kemenangan beruntun di pemenang lengket ter-demosi sejak
   /// demosi / masa percobaan gagal terakhir.
@@ -187,14 +206,43 @@ class LoadLadder {
     this.onProbe,
     this.onRecoveredToAdaptive,
     this.onProxyServing,
+    this.onProxyWindowFailure,
+    this.refreshAdaptive,
+    this.refreshAdaptiveFor,
+    this.onProxyRefreshed,
   });
 
-  /// Anak tangga pemenang sesi saat ini — titik mulai setiap pemuatan berikutnya.
+  /// Anak tangga pemenang sesi audio-only saat ini (hanya proxy atau URI adaptif).
   int get stickyRung => _sticky;
 
-  /// Urutan percobaan satu pemuatan: rotasi mulai dari pemenang lengket.
-  List<int> orderForAttempt() =>
-      [for (var i = 0; i < rungCount; i++) (_sticky + i) % rungCount];
+  /// Kunci trek yang sedang memiliki override muxed khusus-trek (null bila tidak ada).
+  TrackKey? get muxedOverrideTrackKey => _muxedTrackKey;
+
+  /// Anak awal efektif untuk [trackKey]: muxed bila trek itu di-override,
+  /// selainnya [stickyRung] (audio-only).
+  int effectiveRungFor([TrackKey? trackKey]) =>
+      (trackKey != null && _muxedTrackKey == trackKey)
+          ? rungMuxedUri
+          : _sticky;
+
+  /// Urutan percobaan satu pemuatan: mulai dari override muxed trek jika aktif,
+  /// selainnya rotasi audio-only mulai dari pemenang lengket.
+  List<int> orderForAttempt([TrackKey? trackKey]) {
+    final muxedUnavailable =
+        trackKey != null && _muxedUnavailableTrackKeys.contains(trackKey);
+    if (!muxedUnavailable && trackKey != null && _muxedTrackKey == trackKey) {
+      final otherAudio =
+          _sticky == rungAdaptiveProxy ? rungAdaptiveUri : rungAdaptiveProxy;
+      return [rungMuxedUri, _sticky, otherAudio];
+    }
+    final order = [
+      for (var i = 0; i < rungCount; i++) (_sticky + i) % rungCount,
+    ];
+    if (muxedUnavailable) {
+      return order.where((r) => r != rungMuxedUri).toList(growable: false);
+    }
+    return order;
+  }
 
   /// Apakah [run] terakhir mengembalikan pemenang lengket ke anak adaptif
   /// dari anak ter-demosi (Ronde 8093) — diatur ulang di awal tiap [run].
@@ -202,40 +250,69 @@ class LoadLadder {
   /// degradasi (anak yang menang adalah anak terbaik).
   bool get lastRunRecoveredToAdaptive => _lastRunRecoveredToAdaptive;
 
-  /// Majukan pemenang lengket satu anak (dipakai jalur galat putar per trek).
-  /// Ronde 8099: kenaikan bergerak searah prioritas baru (proxy →
-  /// adaptif URI → muxed → proxy).
-  int advance() {
-    _sticky = (_sticky + 1) % rungCount;
-    // Ronde 8093: pindah anak = hitungan masa percobaan mulai dari anak
-    // baru; kembali penuh ke adaptif = keadaan percobaan bersih. Ambang
-    // berjalan TIDAK direset oleh perpindahan antar anak bukan-adaptif —
-    // backoff yang sudah berjalan tidak hilang karena demosi bertambah.
-    // (Ronde 8099: "adaptif" di sini = anak utama rungAdaptiveProxy.)
-    if (_sticky == rungAdaptiveProxy) {
+  /// Majukan anak percobaan untuk pemulihan trek yang sama.
+  /// Proxy -> URI adaptif; URI adaptif -> override muxed khusus [trackKey]
+  /// (dengan [_sticky] kembali ke proxy agar trek berikutnya tetap audio-only).
+  int advance({TrackKey? trackKey}) {
+    if (trackKey != null && _muxedTrackKey == trackKey) {
+      _muxedTrackKey = null;
+      _sticky = rungAdaptiveProxy;
       _resetProbe();
-    } else {
-      _probeWins = 0;
+      return rungAdaptiveProxy;
     }
-    return _sticky;
+    if (_sticky == rungAdaptiveProxy) {
+      _sticky = rungAdaptiveUri;
+      _probeWins = 0;
+      return rungAdaptiveUri;
+    }
+    _sticky = rungAdaptiveProxy;
+    _resetProbe();
+    if (trackKey != null && !_muxedUnavailableTrackKeys.contains(trackKey)) {
+      _muxedTrackKey = trackKey;
+      return rungMuxedUri;
+    }
+    return rungAdaptiveProxy;
   }
 
-  /// Demosikan pemenang lengket langsung ke anak muxed ([rungMuxedUri]):
-  /// dipakai pemulihan galat rentang-tengah pasca-komit agar lagu yang
-  /// sudah berbunyi di jalur adaptif dibangun ulang langsung sebagai sumber muxed.
-  int demoteToMuxed() {
-    _sticky = rungMuxedUri;
-    _probeWins = 0;
-    return _sticky;
+  /// Demosikan hanya [trackKey] ke anak muxed ([rungMuxedUri]) tanpa
+  /// membuat itag 18 lengket lintas trek.
+  int demoteToMuxedForTrack(TrackKey trackKey) {
+    _muxedTrackKey = trackKey;
+    return rungMuxedUri;
   }
 
-  /// Kembalikan pemenang lengket ke anak adaptif (Tahap 3): dipanggil
-  /// saat resolver DIRECT terbukti pulih sesudah penolakan — tanpa ini,
-  /// SATU 403 transien saat muat mendemosi jalur adaptif untuk seluruh
-  /// sesi proses, padahal resolver sudah sehat lagi.
-  /// (Ronde 8099: anak adaptif tujuan = rungAdaptiveProxy.)
+  /// Hapus override muxed khusus-trek (bila cocok dengan [trackKey] atau null).
+  void clearTrackMuxedOverride([TrackKey? trackKey]) {
+    if (trackKey == null || _muxedTrackKey == trackKey) {
+      _muxedTrackKey = null;
+    }
+  }
+
+  /// Tandai [trackKey] tidak memiliki aliran muxed pada sesi ini dan hapus
+  /// override muxed bila sedang aktif.
+  void markMuxedUnavailable(TrackKey trackKey) {
+    _muxedUnavailableTrackKeys.add(trackKey);
+    clearTrackMuxedOverride(trackKey);
+  }
+
+  /// Apakah [trackKey] sudah terbukti tidak memiliki aliran muxed pada sesi ini.
+  bool isMuxedUnavailable(TrackKey trackKey) =>
+      _muxedUnavailableTrackKeys.contains(trackKey);
+
+  /// Hapus penanda ketiadaan muxed (untuk [trackKey] atau seluruhnya bila null).
+  void clearMuxedUnavailable([TrackKey? trackKey]) {
+    if (trackKey == null) {
+      _muxedUnavailableTrackKeys.clear();
+    } else {
+      _muxedUnavailableTrackKeys.remove(trackKey);
+    }
+  }
+
+  /// Kembalikan pemenang lengket ke anak proxy adaptif dan hapus override muxed.
   void resetSticky() {
     _sticky = rungAdaptiveProxy;
+    _muxedTrackKey = null;
+    _muxedUnavailableTrackKeys.clear();
     _resetProbe();
   }
 
@@ -259,8 +336,10 @@ class LoadLadder {
   /// format pulih, tetapi masa percobaan belum dianggap pulih
   /// (angkanya: hitungan reset + ambang ganda), persis perlakuan
   /// lama atas kemenangan bukan-adaptif-utama pada run percobaan.
-  void _afterWin(int from, int to, {required bool probing}) {
+  void _afterWin(int from, int to, {required bool probing, TrackKey? trackKey}) {
     if (to == rungAdaptiveProxy) {
+      _sticky = rungAdaptiveProxy;
+      clearTrackMuxedOverride(trackKey);
       if (from != rungAdaptiveProxy) {
         _lastRunRecoveredToAdaptive = true;
         onRecoveredToAdaptive?.call(from);
@@ -268,20 +347,27 @@ class LoadLadder {
       _resetProbe();
       return;
     }
-    if (probing) {
-      // Masa percobaan gugur di anak adaptif utama dan anak lain yang
-      // menang: kembali ter-demosi dengan backoff berganda, tanpa loop.
-      _failProbe();
+    if (to == rungAdaptiveUri) {
+      _sticky = rungAdaptiveUri;
+      clearTrackMuxedOverride(trackKey);
+      if (probing) {
+        _failProbe();
+        return;
+      }
+      if (to != from) {
+        _probeWins = 0;
+        if (from == rungAdaptiveProxy) onDemoted?.call(to);
+        return;
+      }
+      _probeWins++;
       return;
     }
-    if (to != from) {
-      // Pindah anak bukan-adaptif-utama: hitungan mulai dari anak baru.
-      _probeWins = 0;
-      if (from == rungAdaptiveProxy) onDemoted?.call(to);
-      return;
-    }
-    // Menang lagi di pemenang lengket ter-demosi yang sama.
-    _probeWins++;
+    // Kemenangan muxed tidak pernah lengket lintas trek: _sticky tetap audio-only,
+    // namun trek pemenang dicatat agar pemulihan rentang-tengah dan diagnostik
+    // melihat anak aslinya.
+    _sticky = from;
+    if (trackKey != null) _muxedTrackKey = trackKey;
+    if (probing) _failProbe();
   }
 
   /// Jalankan satu pemuatan menaiki tangga: [attempt] membangun & memasang sumber
@@ -320,6 +406,7 @@ class LoadLadder {
   /// (builds/bukti-ronde-8099/RANCANG-8099.md §3, termasuk anggaran
   /// permintaan worst-case per pembangunan di sana).
   Future<int> run({
+    TrackKey? trackKey,
     required Future<void> Function(int rung) attempt,
     void Function(int rung, Object error, StackTrace stackTrace)? onRungFailed,
     bool Function(Object error)? isAbortError,
@@ -327,19 +414,17 @@ class LoadLadder {
         prepareAdaptiveRetry,
   }) async {
     _lastRunRecoveredToAdaptive = false;
-    // Ronde 8093: masa percobaan — tangga ter-demosi yang sudah menang
-    // _probeThreshold kali beruntun di anak lengketnya mencoba anak
-    // adaptif SEKALI di depan pada pemuatan ini; anak-anak lain menyusul
-    // dalam rotasi pemenang seperti biasa.
-    // (Ronde 8099: anak adaptif yang dicoba di depan = rungAdaptiveProxy.)
-    final probing =
-        _sticky != rungAdaptiveProxy && _probeWins >= _probeThreshold;
+    final hasMuxedOverride =
+        trackKey != null && _muxedTrackKey == trackKey;
+    final probing = !hasMuxedOverride &&
+        _sticky != rungAdaptiveProxy &&
+        _probeWins >= _probeThreshold;
     final order = probing
         ? [
             rungAdaptiveProxy,
-            ...orderForAttempt().where((r) => r != rungAdaptiveProxy),
+            ...orderForAttempt(trackKey).where((r) => r != rungAdaptiveProxy),
           ]
-        : orderForAttempt();
+        : orderForAttempt(trackKey);
     if (probing) onProbe?.call(_sticky, _probeWins);
     Object? lastError;
     StackTrace? lastStack;
@@ -352,8 +437,7 @@ class LoadLadder {
       try {
         await attempt(rung);
         final from = _sticky;
-        _sticky = rung;
-        _afterWin(from, rung, probing: probing);
+        _afterWin(from, rung, probing: probing, trackKey: trackKey);
         return rung;
       } catch (e, st) {
         if (isAbortError?.call(e) ?? false) {
@@ -382,8 +466,7 @@ class LoadLadder {
             try {
               await attempt(rung);
               final from = _sticky;
-              _sticky = rung;
-              _afterWin(from, rung, probing: probing);
+              _afterWin(from, rung, probing: probing, trackKey: trackKey);
               return rung;
             } catch (e2, st2) {
               if (isAbortError?.call(e2) ?? false) {
@@ -398,6 +481,11 @@ class LoadLadder {
               continue;
             }
           }
+        }
+        if (rung == rungMuxedUri &&
+            trackKey != null &&
+            _muxedTrackKey == trackKey) {
+          _muxedTrackKey = null;
         }
         lastError = e;
         lastStack = st;
@@ -500,5 +588,18 @@ class LoadLadder {
         onServingFormat: onProxyServing == null
             ? null
             : (info) => onProxyServing!(t, info),
+        onWindowFailure: onProxyWindowFailure == null
+            ? null
+            : (statusCode, isTransportError, reqStart) =>
+                onProxyWindowFailure!(t, statusCode, isTransportError, reqStart),
+        refreshPrimary:
+            refreshAdaptive == null ? null : () => refreshAdaptive!(t),
+        refreshPrimaryFor: refreshAdaptiveFor == null
+            ? null
+            : (failedInfo) => refreshAdaptiveFor!(t, failedInfo),
+        onPrimaryRefreshed: onProxyRefreshed == null
+            ? null
+            : (fresh, reqStart, statusCode) =>
+                onProxyRefreshed!(t, fresh, reqStart, statusCode),
       );
 }

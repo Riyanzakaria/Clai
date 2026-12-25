@@ -81,24 +81,90 @@ int? extractMedia3ErrorCode(Object e) {
   return null;
 }
 
+/// Apakah [e] menandakan gangguan transport/timeout jaringan (bukan penolakan
+/// format/izin dari server): Socket/Timeout/HttpException, Dio timeout/koneksi,
+/// Media3 2001/2002/1003, atau aliran byte macet.
+bool isTransportOrTimeoutError(Object e) {
+  if (e is TimeoutException || e is SocketException || e is HttpException) {
+    return true;
+  }
+  if (e is DioException) {
+    return e.type == DioExceptionType.connectionTimeout ||
+        e.type == DioExceptionType.sendTimeout ||
+        e.type == DioExceptionType.receiveTimeout ||
+        e.type == DioExceptionType.connectionError;
+  }
+  final code = extractMedia3ErrorCode(e);
+  if (code == 1003 || code == 2001 || code == 2002) return true;
+  final s = e is PlayerException ? (e.message ?? '') : e.toString();
+  return s.contains('aliran byte macet') ||
+      s.contains('SocketException') ||
+      s.contains('TimeoutException') ||
+      s.contains('HttpException') ||
+      s.contains('ERROR_CODE_TIMEOUT') ||
+      s.contains('ERROR_CODE_IO_NETWORK_CONNECTION_FAILED') ||
+      s.contains('ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT');
+}
+
 /// Apakah [e] termasuk kelas galat kegagalan rentang-tengah / seek pasca-komit
 /// pada trek yang sudah berbunyi: gagal urai kontainer/manifes (Media3
 /// 3001..3004), posisi baca keluar jangkauan (2008), penolakan rentang tengah
 /// dari proxy lokal (2004 HTTP 500 dari [ResolvingAudioSource]), atau pesan urai
 /// kontainer ExoPlayer (`contentIsMalformed=true`, `ParserException`, dll.).
+/// Apakah [e] menandakan status HTTP 500 (media3=2004 atau pesan HTTP 500).
+bool isHttp500Error(Object e) {
+  final msg = e is PlayerException ? (e.message ?? '') : e.toString();
+  return msg.contains('HTTP 500') ||
+      msg.contains('Response code: 500') ||
+      msg.contains('status=500');
+}
+
+/// Apakah [e] menandakan ketiadaan aliran muxed pada [LoadLadder.childFor]
+/// mode strict (bukan gangguan jaringan).
+bool isMuxedUnavailableError(Object e) =>
+    e is StateError && e.message.contains('aliran muxed tidak tersedia');
+
+/// Apakah [e] adalah penolakan spesifik-lagu / katalog / format (bukan gangguan
+/// jaringan global): ketiadaan muxed, wilayah tidak tersedia, HTTP 403/404/410/416
+/// konten tertentu, atau galat urai/kontainer Media3 (3001..3004, 2003, 2005, 2008).
+/// Dipakai oleh onRungFailed agar satu lagu rusak tidak menyalakan cap jaringan
+/// global 60 dtk yang memotong lagu sehat berikutnya di pintu.
+bool isTrackSpecificRejectionError(Object e) {
+  if (isTransportOrTimeoutError(e)) return false;
+  if (isMuxedUnavailableError(e)) return true;
+  if (e.runtimeType.toString() == 'RegionUnavailableException') return true;
+  final code = extractMedia3ErrorCode(e);
+  if (code != null) {
+    if (code >= 3001 && code <= 3004) return true;
+    if (code == 2003 || code == 2005 || code == 2008) return true;
+  }
+  final s = e is PlayerException ? (e.message ?? '') : e.toString();
+  if (code == 2004 || s.contains('ERROR_CODE_IO_BAD_HTTP_STATUS')) {
+    return s.contains('HTTP 403') ||
+        s.contains('Response code: 403') ||
+        s.contains('HTTP 404') ||
+        s.contains('Response code: 404') ||
+        s.contains('HTTP 410') ||
+        s.contains('Response code: 410') ||
+        s.contains('HTTP 416') ||
+        s.contains('Response code: 416');
+  }
+  return s.contains('ditolak pada rentang tengah') ||
+      s.contains('ditolak setelah byte utama disajikan') ||
+      s.contains('ERROR_CODE_PARSING_CONTAINER') ||
+      s.contains('ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE') ||
+      s.contains('ERROR_CODE_IO_FILE_NOT_FOUND') ||
+      s.contains('contentIsMalformed=true') ||
+      s.contains('ParserException') ||
+      s.contains('UnrecognizedInputFormatException');
+}
+
 bool isMidStreamRecoverableError(Object e) {
   final code = extractMedia3ErrorCode(e);
   if (code != null) {
     if (code >= 3001 && code <= 3004) return true;
     if (code == 2008) return true;
-    if (code == 2004) {
-      final msg = e is PlayerException ? (e.message ?? '') : e.toString();
-      if (msg.contains('HTTP 500') ||
-          msg.contains('Response code: 500') ||
-          msg.contains('status=500')) {
-        return true;
-      }
-    }
+    if (code == 2004 && isHttp500Error(e)) return true;
   }
   final s = e is PlayerException ? (e.message ?? '') : e.toString();
   return s.contains('ERROR_CODE_PARSING_CONTAINER') ||
@@ -107,7 +173,8 @@ bool isMidStreamRecoverableError(Object e) {
       s.contains('ParserException') ||
       s.contains('UnrecognizedInputFormatException') ||
       s.contains('ditolak pada rentang tengah') ||
-      s.contains('ditolak setelah byte utama disajikan');
+      s.contains('ditolak setelah byte utama disajikan') ||
+      s.contains('EOFException');
 }
 
 /// Segmen sebab NATIF dari pesan PlayerException (Ronde 8098).

@@ -99,9 +99,11 @@ class MainActivity : AudioServiceActivity() {
                 if (c > 0) {
                     val rms = sqrt(a / c)
                     val db = if (rms <= 0.0) -96.0 else 20 * log10(rms)
-                    try {
-                        visSink?.success(mapOf("sessionId" to sessionId, "rmsDb" to db))
-                    } catch (_: Exception) {
+                    runOnUiThread {
+                        try {
+                            visSink?.success(mapOf("sessionId" to sessionId, "rmsDb" to db))
+                        } catch (_: Exception) {
+                        }
                     }
                 }
             }

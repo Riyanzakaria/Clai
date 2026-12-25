@@ -186,7 +186,7 @@ void main() {
       expect(won, LoadLadder.rungAdaptiveUri);
       expect(l.stickyRung, LoadLadder.rungAdaptiveUri);
       expect(l.orderForAttempt().first, LoadLadder.rungAdaptiveUri);
-      expect(l.advance(), LoadLadder.rungMuxedUri);
+      expect(l.advance(trackKey: t('a').key), LoadLadder.rungMuxedUri);
     });
 
     test('childFor: berkas unduhan & trek lokal melewati tangga', () async {

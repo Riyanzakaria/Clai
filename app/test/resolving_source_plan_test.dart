@@ -422,6 +422,186 @@ void main() {
     expect(fb!.mimeType, 'video/mp4');
     expect(fb.url, startsWith('https://'));
   });
+
+  test('enforceChunkInactivityTimeout: memutus aliran macet setelah chunk awal', () async {
+    final ctl = StreamController<List<int>>();
+    final guarded = enforceChunkInactivityTimeout(
+      ctl.stream,
+      timeout: const Duration(milliseconds: 60),
+    );
+    ctl.add([1, 2, 3]);
+    final chunks = <List<int>>[];
+    Object? err;
+    final done = Completer<void>();
+    guarded.listen(
+      chunks.add,
+      onError: (Object e) => err = e,
+      onDone: done.complete,
+    );
+    await done.future.timeout(const Duration(seconds: 2));
+    expect(chunks, [
+      [1, 2, 3],
+    ]);
+    expect(err, isA<TimeoutException>());
+    await ctl.close();
+  });
+
+  group(': maxChunkBytes 512 KiB & penyegaran URL itag sama pada reqStart > 0', () {
+    const track = Track(
+      key: TrackKey('ytmusic', 'p1'),
+      title: 'Uji ',
+      artistNames: 'Artis',
+      playableRef: 'p1',
+    );
+    StreamInfo mkInfo(String url, {int? itag = 251, String mime = 'audio/mp4', int? len = 2000000}) =>
+        StreamInfo(
+          url: url,
+          mimeType: mime,
+          itag: itag,
+          contentLength: len,
+          expiresAt: DateTime.now().add(const Duration(hours: 1)),
+        );
+
+    test('maxChunkBytes selaras SegmentedFetcher = 512 KiB', () {
+      expect(ResolvingAudioSource.maxChunkBytes, 512 * 1024);
+    });
+
+    test('403 pada reqStart > 0 → refreshPrimary itag sama sembuh 206 tanpa fallback muxed', () async {
+      var refreshCalls = 0;
+      var refreshedEvents = 0;
+      final src = ResolvingAudioSource(
+        track,
+        () async => mkInfo('https://contoh/gen1'),
+        refreshPrimary: () async {
+          refreshCalls++;
+          return mkInfo('https://contoh/gen2');
+        },
+        resolveFallback: () async => mkInfo('https://contoh/muxed', itag: 18),
+        onPrimaryRefreshed: (fresh, reqStart, statusCode) {
+          refreshedEvents++;
+          expect(fresh.url, 'https://contoh/gen2');
+          expect(reqStart, ResolvingAudioSource.maxChunkBytes);
+          expect(statusCode, 403);
+        },
+        fetcher: (uri, {required start, required endInclusive}) async {
+          if (uri.path == '/gen1' && start > 0) {
+            return FetchedBytes(statusCode: 403, contentLength: 0, body: const Stream.empty());
+          }
+          final len = endInclusive - start + 1;
+          return FetchedBytes(
+            statusCode: 206,
+            contentLength: len,
+            contentRange: 'bytes $start-$endInclusive/2000000',
+            body: Stream.value(List.filled(len, 0xAA)),
+          );
+        },
+      )..retryDelays = [Duration.zero];
+
+      final r0 = await src.request(0, null);
+      expect(r0.contentLength, ResolvingAudioSource.maxChunkBytes);
+
+      final r1 = await src.request(ResolvingAudioSource.maxChunkBytes, null);
+      expect(r1.offset, ResolvingAudioSource.maxChunkBytes);
+      expect(r1.contentLength, ResolvingAudioSource.maxChunkBytes);
+      expect(refreshCalls, 1);
+      expect(refreshedEvents, 1);
+      expect(src.fallbackActive, isFalse);
+    });
+
+    test('410 Gone pada reqStart > 0 → langsung refreshPrimary itag sama dan sembuh 206', () async {
+      var gen1MidHits = 0;
+      var refreshCalls = 0;
+      final src = ResolvingAudioSource(
+        track,
+        () async => mkInfo('https://contoh/gen1'),
+        refreshPrimary: () async {
+          refreshCalls++;
+          return mkInfo('https://contoh/gen2');
+        },
+        fetcher: (uri, {required start, required endInclusive}) async {
+          if (uri.path == '/gen1' && start > 0) {
+            gen1MidHits++;
+            return FetchedBytes(statusCode: 410, contentLength: 0, body: const Stream.empty());
+          }
+          final len = endInclusive - start + 1;
+          return FetchedBytes(
+            statusCode: 206,
+            contentLength: len,
+            contentRange: 'bytes $start-$endInclusive/2000000',
+            body: Stream.value(List.filled(len, 0xAA)),
+          );
+        },
+      )..retryDelays = [Duration.zero, Duration.zero];
+
+      await src.request(0, null);
+      final r1 = await src.request(ResolvingAudioSource.maxChunkBytes, null);
+      expect(r1.offset, ResolvingAudioSource.maxChunkBytes);
+      expect(gen1MidHits, 1); // 410 tidak buang retryDelays pada URL mati
+      expect(refreshCalls, 1);
+    });
+
+    test('refreshPrimary dengan itag berbeda atau contentLength tak cocok ditolak demi keamanan kontainer', () async {
+      final src = ResolvingAudioSource(
+        track,
+        () async => mkInfo('https://contoh/gen1', itag: 251, len: 2000000),
+        refreshPrimary: () async => mkInfo('https://contoh/gen2', itag: 140, len: 2000000),
+        fetcher: (uri, {required start, required endInclusive}) async {
+          if (start > 0) {
+            return FetchedBytes(statusCode: 403, contentLength: 0, body: const Stream.empty());
+          }
+          final len = endInclusive - start + 1;
+          return FetchedBytes(
+            statusCode: 206,
+            contentLength: len,
+            contentRange: 'bytes $start-$endInclusive/2000000',
+            body: Stream.value(List.filled(len, 0xAA)),
+          );
+        },
+      )..retryDelays = [Duration.zero];
+
+      await src.request(0, null);
+      await expectLater(
+        src.request(ResolvingAudioSource.maxChunkBytes, null),
+        throwsException,
+      );
+      expect(src.fallbackActive, isFalse);
+    });
+
+    test('aturan perolehan: URL segar yang tetap 403 tidak memicu loop penyegaran', () async {
+      var refreshCalls = 0;
+      final src = ResolvingAudioSource(
+        track,
+        () async => mkInfo('https://contoh/gen1'),
+        refreshPrimary: () async {
+          refreshCalls++;
+          return mkInfo('https://contoh/gen${refreshCalls + 1}');
+        },
+        fetcher: (uri, {required start, required endInclusive}) async {
+          if (start > 0) {
+            return FetchedBytes(statusCode: 403, contentLength: 0, body: const Stream.empty());
+          }
+          final len = endInclusive - start + 1;
+          return FetchedBytes(
+            statusCode: 206,
+            contentLength: len,
+            contentRange: 'bytes $start-$endInclusive/2000000',
+            body: Stream.value(List.filled(len, 0xAA)),
+          );
+        },
+      )..retryDelays = [Duration.zero];
+
+      await src.request(0, null);
+      await expectLater(
+        src.request(ResolvingAudioSource.maxChunkBytes, null),
+        throwsException,
+      );
+      await expectLater(
+        src.request(ResolvingAudioSource.maxChunkBytes, null),
+        throwsException,
+      );
+      expect(refreshCalls, 1);
+    });
+  });
 }
 
 Future<({int status, List<int> bytes})> _httpGetRange(

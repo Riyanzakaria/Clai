@@ -66,6 +66,37 @@ class ResolvingAudioSource extends StreamAudioSource {
   /// sini. Ambilan yang gagal tidak melaporkan apa pun.
   final void Function(StreamInfo info)? onServingFormat;
 
+  /// Dipanggil saat satu jendela gagal (status HTTP >=400 atau galat transport)
+  /// agar handler membedakan penolakan adaptif dari gangguan jaringan.
+  final void Function(int? statusCode, bool isTransportError, int reqStart)?
+      onWindowFailure;
+
+  /// Penyegar URL utama (): dipanggil saat permintaan rentang tengah
+  /// (`reqStart > 0` atau pasca-byte-0) ditolak HTTP 403/410. Kandidat baru
+  /// hanya diterima bila lulus [isCompatiblePrimaryRefresh] (itag/kontainer
+  /// sama) agar byte dua berkas tidak pernah bercampur.
+  final Future<StreamInfo?> Function()? refreshPrimary;
+
+  /// Varian penyegar URL utama bertarget info gagal (): meneruskan
+  /// [StreamInfo] lama (termasuk `itag`) agar penyegaran dapat menaikkan
+  /// aliran anonim ke URL DIRECT-1 ber-PoToken pada itag/kontainer yang sama.
+  final Future<StreamInfo?> Function(StreamInfo failedInfo)? refreshPrimaryFor;
+
+  /// Callback observabilitas saat penyegaran URL utama berhasil menyajikan
+  /// jendela yang semula ditolak 403/410.
+  final void Function(StreamInfo fresh, int reqStart, int statusCode)?
+      onPrimaryRefreshed;
+
+  /// Topi keras jumlah penyegaran URL utama per sumber (aturan perolehan:
+  /// penyegaran pertama selalu diizinkan; berikutnya hanya bila ada minimal
+  /// satu jendela yang tuntas sejak penyegaran terakhir).
+  final int maxPrimaryRefreshes;
+
+  /// Batas waktu keras untuk satu panggilan [refreshPrimary] ():
+  /// mencegah proxy memblokir ExoPlayer di keadaan Buffering selama puluhan
+  /// detik bila DIRECT-1 / WebView melambat di perangkat nyata.
+  final Duration refreshTimeout;
+
   /// Kunci identitas sajian terakhir yang sudah dilaporkan
   /// (itag|url) — penanda perubahan untuk [onServingFormat].
   String? _servingReportedKey;
@@ -79,8 +110,9 @@ class ResolvingAudioSource extends StreamAudioSource {
     Duration(milliseconds: 900),
   ];
 
-  /// Batas satu jendela ambil upstream (byte) — lihat cacat 1.
-  static const int maxChunkBytes = 1048576;
+  /// Batas satu jendela ambil upstream (byte) — diselaraskan dengan
+  /// SegmentedFetcher (512 KiB, di bawah dinding ~1 MiB per permintaan).
+  static const int maxChunkBytes = 524288;
 
   /// UA keluarga klien ANDROID — pasangan URL yang diterbitkan klien itu.
   static const String playerUserAgent =
@@ -88,6 +120,10 @@ class ResolvingAudioSource extends StreamAudioSource {
 
   StreamInfo? _primary;
   Future<StreamInfo>? _primaryInFlight;
+  Future<StreamInfo?>? _refreshInFlight;
+  int _primaryRefreshCount = 0;
+  int _primaryWindowsSucceeded = 0;
+  int _primaryWindowsAtLastRefresh = 0;
   StreamInfo? _fallback;
   Future<StreamInfo?>? _fallbackFuture;
   bool _onFallback = false;
@@ -98,6 +134,10 @@ class ResolvingAudioSource extends StreamAudioSource {
   /// Pengambil opsional berend inklusif opsional (`null` = rentang terbuka / GET penuh).
   final OpenRangeFetcher? openFetcher;
   final bool _hasCustomFetcher;
+
+  /// Paksa pengiriman rentang lewat parameter query `&range=start-end`
+  /// (protokol asli googlevideo / OnDevice / NewPipe) juga untuk host uji lokal.
+  final bool forceRangeQueryParam;
 
   /// Apakah sumber ini sudah beralih ke cadangan muxed (untuk laporan diagnostik).
   bool get fallbackActive => _onFallback;
@@ -114,6 +154,13 @@ class ResolvingAudioSource extends StreamAudioSource {
     this.openFetcher,
     this.onPrimaryRejected,
     this.onServingFormat,
+    this.onWindowFailure,
+    this.refreshPrimary,
+    this.refreshPrimaryFor,
+    this.onPrimaryRefreshed,
+    this.maxPrimaryRefreshes = 24,
+    this.refreshTimeout = const Duration(seconds: 5),
+    this.forceRangeQueryParam = false,
   }) : _hasCustomFetcher = fetcher != null {
     this.fetcher = fetcher ?? _defaultFetch;
   }
@@ -125,29 +172,92 @@ class ResolvingAudioSource extends StreamAudioSource {
   /// Satu HttpClient bersama: pooling koneksi ke googlevideo antar permintaan range.
   static final HttpClient _client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
 
+  /// Apakah [uri] adalah URL aliran `googlevideo.com/videoplayback` yang
+  /// mendukung protokol rentang query `&range=start-end` (OnDevice / NewPipe).
+  static bool isGoogleVideoRangeQueryUri(Uri uri) =>
+      uri.host.toLowerCase().endsWith('googlevideo.com') &&
+      uri.path.contains('videoplayback');
+
+  /// Ekstrak total panjang berkas dari parameter query `clen=` pada URL
+  /// googlevideo bila tersedia.
+  static int? parseClenFromUri(Uri uri) {
+    final raw = uri.queryParameters['clen'];
+    if (raw == null || raw.isEmpty) return null;
+    final n = int.tryParse(raw);
+    return (n != null && n > 0) ? n : null;
+  }
+
+  /// Tempel/ganti parameter query `range=<start>-<endInclusive>` secara aman
+  /// tanpa mengubah percent-encoding parameter sensitif lain (sig/n/pot/sparams).
+  static Uri withRangeQueryParam(
+    Uri uri, {
+    required int start,
+    required int endInclusive,
+  }) {
+    var raw = uri.toString();
+    raw = raw.replaceAll(RegExp(r'([?&])range=[^&]*&?'), r'$1');
+    if (raw.endsWith('?') || raw.endsWith('&')) {
+      raw = raw.substring(0, raw.length - 1);
+    }
+    final sep = raw.contains('?') ? '&' : '?';
+    return Uri.parse('$raw${sep}range=$start-$endInclusive');
+  }
+
   /// Pengambil byte bawaan (dart:io — tumpukan yang sama di perangkat & uji desktop).
   /// [userAgent] = pasangan UA–URL info yang sedang diambil (jalur
   /// DIRECT-1 membawa UA penerbitnya); null = UA bawaan keluarga ANDROID.
+  ///
+  /// (/ NewPipe): untuk URL `googlevideo.com/videoplayback`
+  /// dengan rentang terbatas ([endInclusive] != null), rentang dikirim lewat
+  /// parameter query `&range=<start>-<endInclusive>` TANPA header HTTP `Range:`
+  /// agar lolos cekikan/403 header Range di atas ~1 MiB, lalu respons `200 OK`
+  /// berpotongan diterjemahkan menjadi `206` + `Content-Range` bagi ExoPlayer.
   /// Bila [endInclusive] null: [start] == 0 mengirim GET penuh tanpa Range,
   /// [start] > 0 mengirim Range terbuka (`bytes=<start>-`) untuk jalur muxed.
   static Future<FetchedBytes> fetchHttpRange(Uri uri,
-      {required int start, int? endInclusive, String? userAgent}) async {
-    final req = await _client.getUrl(uri);
+      {required int start,
+      int? endInclusive,
+      String? userAgent,
+      int? knownTotal,
+      bool? useRangeQueryParam,
+      Duration chunkTimeout = const Duration(seconds: 15)}) async {
+    // pemutaran ExoPlayer
+    // tetap memakai header HTTP `Range: bytes=start-end` terbatas (512 KiB);
+    // `&range=0-1023` hanya dipakai sebagai probe awal di tahap resolusi.
+    final rangeByQuery = endInclusive != null && (useRangeQueryParam ?? false);
+    final targetUri = rangeByQuery
+        ? withRangeQueryParam(uri, start: start, endInclusive: endInclusive)
+        : uri;
+    final req = await _client.getUrl(targetUri);
     req.headers.set(HttpHeaders.userAgentHeader, userAgent ?? playerUserAgent);
-    if (endInclusive != null) {
-      // Range terbatas (inklusif di kedua ujung, per semantik header HTTP).
-      req.headers.set(HttpHeaders.rangeHeader, 'bytes=$start-$endInclusive');
-    } else if (start > 0) {
-      // Range terbuka untuk aliran progresif setelah fallback muxed.
-      req.headers.set(HttpHeaders.rangeHeader, 'bytes=$start-');
+    if (!rangeByQuery) {
+      if (endInclusive != null) {
+        // Range terbatas (inklusif di kedua ujung, per semantik header HTTP).
+        req.headers.set(HttpHeaders.rangeHeader, 'bytes=$start-$endInclusive');
+      } else if (start > 0) {
+        // Range terbuka untuk aliran progresif setelah fallback muxed.
+        req.headers.set(HttpHeaders.rangeHeader, 'bytes=$start-');
+      }
     }
     final res = await req.close().timeout(const Duration(seconds: 20));
+    var statusCode = res.statusCode;
+    var contentRange = res.headers.value(HttpHeaders.contentRangeHeader);
+    if (rangeByQuery &&
+        statusCode == HttpStatus.ok &&
+        contentRange == null &&
+        res.contentLength > 0 &&
+        res.contentLength <= (endInclusive - start + 1)) {
+      final total = knownTotal ?? parseClenFromUri(uri);
+      final actualEnd = start + res.contentLength - 1;
+      statusCode = HttpStatus.partialContent;
+      contentRange = 'bytes $start-$actualEnd/${total ?? '*'}';
+    }
     return FetchedBytes(
-      statusCode: res.statusCode,
+      statusCode: statusCode,
       contentLength: res.contentLength,
-      contentRange: res.headers.value(HttpHeaders.contentRangeHeader),
+      contentRange: contentRange,
       contentType: res.headers.contentType?.mimeType,
-      body: res,
+      body: enforceChunkInactivityTimeout(res, timeout: chunkTimeout),
     );
   }
 
@@ -172,7 +282,32 @@ class ResolvingAudioSource extends StreamAudioSource {
         info = _fallback!;
         attempt = await _fetchFallback(info, reqStart, end);
       } else {
-        attempt = await _fetchPrimaryWithRetry(info, reqStart, end);
+        final fastRefreshMidRange = reqStart > 0 &&
+            !info.viaDirectPath &&
+            (refreshPrimaryFor != null || refreshPrimary != null);
+        attempt = await _fetchPrimaryWithRetry(
+          info,
+          reqStart,
+          end,
+          skipForbiddenRetries: fastRefreshMidRange,
+        );
+        if (!_onFallback &&
+            !_isSuccessStatus(attempt.statusCode) &&
+            (attempt.statusCode == HttpStatus.forbidden ||
+                attempt.statusCode == HttpStatus.gone) &&
+            (reqStart > 0 || _hasServedPrimaryBytes) &&
+            (refreshPrimaryFor != null || refreshPrimary != null)) {
+          final rejectedStatus = attempt.statusCode;
+          final fresh = await _refreshPrimaryOnce(info);
+          if (fresh != null) {
+            unawaited(attempt.body.drain<void>().catchError((_) {}));
+            info = fresh;
+            attempt = await _fetchBounded(info, reqStart, end);
+            if (_isSuccessStatus(attempt.statusCode)) {
+              onPrimaryRefreshed?.call(info, reqStart, rejectedStatus);
+            }
+          }
+        }
         if (_onFallback && _fallback != null) {
           // Permintaan serentak lain sudah memicu fallback sebelum byte utama
           // disajikan; buang hasil utama agar kedua berkas tak bercampur.
@@ -180,13 +315,13 @@ class ResolvingAudioSource extends StreamAudioSource {
           info = _fallback!;
           attempt = await _fetchFallback(info, reqStart, end);
         } else if (!_isSuccessStatus(attempt.statusCode)) {
+          onWindowFailure?.call(attempt.statusCode, false, reqStart);
           unawaited(attempt.body.drain<void>().catchError((_) {}));
           // Invarian byte-0: peralihan ke cadangan muxed hanya sah pada byte 0
           // sebelum SATU byte pun dari aliran utama disajikan. Penolakan di
           // reqStart > 0 atau sesudah byte utama mengalir tidak boleh menyambung
           // berkas cadangan ke aliran utama.
-          final canFallback = reqStart == 0 &&
-              !_hasServedPrimaryBytes &&
+          final canFallback = !_hasServedPrimaryBytes &&
               resolveFallback != null;
           if (!canFallback) {
             throw Exception(
@@ -221,6 +356,7 @@ class ResolvingAudioSource extends StreamAudioSource {
 
     if (!_onFallback) {
       _hasServedPrimaryBytes = true;
+      _primaryWindowsSucceeded++;
     }
 
     // Ronde 8097: ambilan berhasil — [info] kini adalah format yang
@@ -244,6 +380,16 @@ class ResolvingAudioSource extends StreamAudioSource {
     if (plan.sourceLength != null) _knownTotal = plan.sourceLength;
     var stream = attempt.body;
     if (plan.skipBytes > 0) stream = skipBytes(stream, plan.skipBytes);
+    if (onWindowFailure != null) {
+      stream = stream.transform(
+        StreamTransformer<List<int>, List<int>>.fromHandlers(
+          handleError: (e, st, sink) {
+            onWindowFailure!(null, _isTransportFetchError(e), reqStart);
+            sink.addError(e, st);
+          },
+        ),
+      );
+    }
     // ignore: experimental_member_use
     return StreamAudioResponse(
       rangeRequestsSupported: plan.rangeRequestsSupported,
@@ -267,6 +413,48 @@ class ResolvingAudioSource extends StreamAudioSource {
         _primaryInFlight = null;
       }
     }();
+  }
+
+  Future<StreamInfo?> _refreshPrimaryOnce(StreamInfo failedInfo) {
+    final current = _primary;
+    if (current != null && !identical(current, failedInfo)) {
+      return Future.value(current);
+    }
+    final inFlight = _refreshInFlight;
+    if (inFlight != null) return inFlight;
+    final earned = _primaryWindowsSucceeded > _primaryWindowsAtLastRefresh;
+    if (_primaryRefreshCount >= maxPrimaryRefreshes ||
+        (_primaryRefreshCount > 0 && !earned)) {
+      return Future.value(null);
+    }
+    _primaryRefreshCount++;
+    _primaryWindowsAtLastRefresh = _primaryWindowsSucceeded;
+    final future = () async {
+      try {
+        final refreshFuture = refreshPrimaryFor != null
+            ? refreshPrimaryFor!(failedInfo)
+            : refreshPrimary?.call();
+        final fresh = refreshFuture == null
+            ? null
+            : await refreshFuture.timeout(refreshTimeout);
+        if (fresh == null) return null;
+        if (!isCompatiblePrimaryRefresh(
+          failedInfo,
+          fresh,
+          knownTotal: _knownTotal,
+        )) {
+          return null;
+        }
+        _primary = fresh;
+        return fresh;
+      } catch (_) {
+        return null;
+      } finally {
+        _refreshInFlight = null;
+      }
+    }();
+    _refreshInFlight = future;
+    return future;
   }
 
   Future<StreamInfo?> _resolveFallbackOnce() {
@@ -295,6 +483,8 @@ class ResolvingAudioSource extends StreamAudioSource {
         start: w.start,
         endInclusive: w.endInclusive,
         userAgent: info.userAgent,
+        knownTotal: _knownTotal ?? info.contentLength,
+        useRangeQueryParam: forceRangeQueryParam ? true : null,
       );
     }
     return fetcher(uri, start: w.start, endInclusive: w.endInclusive);
@@ -330,22 +520,54 @@ class ResolvingAudioSource extends StreamAudioSource {
     return fetcher(uri, start: reqStart, endInclusive: endInclusive);
   }
 
+  static bool _isTransportFetchError(Object e) =>
+      e is SocketException || e is TimeoutException || e is HttpException;
+
   /// Ambil jendela dari URL UTAMA dengan coba-ulang sebelum vonis:
-  /// status 403/429 dicoba lagi pada URL yang sama sesudah jeda
-  /// [retryDelays] (403 transien adalah pelajaran MWEB upstream dan pola
-  /// drain E3 Tahap 2: ≤3 percobaan per jendela). Status lain langsung
-  /// dikembalikan ke pemanggil (yang memutuskan fallback).
+  /// satu coba-ulang cepat untuk galat transport ([SocketException],
+  /// [TimeoutException], [HttpException]), serta status 403/429 dicoba lagi
+  /// pada URL yang sama sesudah jeda [retryDelays]. HTTP 500 tetap sekali
+  /// tembak pada byte 0 agar fallback berjalan seketika.
   Future<FetchedBytes> _fetchPrimaryWithRetry(
-      StreamInfo info, int reqStart, int? end) async {
-    var attempt = await _fetchBounded(info, reqStart, end);
+    StreamInfo info,
+    int reqStart,
+    int? end, {
+    bool skipForbiddenRetries = false,
+  }) async {
+    var transportRetried = false;
+    Future<FetchedBytes> fetchOnce() async {
+      while (true) {
+        try {
+          return await _fetchBounded(info, reqStart, end);
+        } catch (e) {
+          if (!transportRetried && _isTransportFetchError(e)) {
+            transportRetried = true;
+            final delay = retryDelays.isEmpty
+                ? Duration.zero
+                : (retryDelays.first == Duration.zero
+                    ? Duration.zero
+                    : const Duration(milliseconds: 200));
+            if (delay > Duration.zero) await Future<void>.delayed(delay);
+            continue;
+          }
+          if (_isTransportFetchError(e)) {
+            onWindowFailure?.call(null, true, reqStart);
+          }
+          rethrow;
+        }
+      }
+    }
+
+    var attempt = await fetchOnce();
     var i = 0;
-    while ((attempt.statusCode == HttpStatus.forbidden ||
+    while (((attempt.statusCode == HttpStatus.forbidden &&
+                !skipForbiddenRetries) ||
             attempt.statusCode == 429) &&
         i < retryDelays.length) {
       unawaited(attempt.body.drain<void>().catchError((_) {}));
       final delay = retryDelays[i++];
       if (delay > Duration.zero) await Future<void>.delayed(delay);
-      attempt = await _fetchBounded(info, reqStart, end);
+      attempt = await fetchOnce();
     }
     return attempt;
   }
@@ -483,6 +705,53 @@ Stream<List<int>> skipBytes(Stream<List<int>> source, int count) async* {
   }
 }
 
+/// Terapkan timeout inaktivitas antar-chunk pada aliran byte HTTP agar soket
+/// yang membisu setelah header 200/206 tidak menahan proxy lokal tanpa batas.
+Stream<List<int>> enforceChunkInactivityTimeout(
+  Stream<List<int>> source, {
+  Duration timeout = const Duration(seconds: 15),
+}) =>
+    source.timeout(
+      timeout,
+      onTimeout: (sink) {
+        sink.addError(
+          TimeoutException(
+            'aliran byte macet >${timeout.inSeconds} dtk',
+            timeout,
+          ),
+        );
+        sink.close();
+      },
+    );
+
 void unawaited(Future<void> f) {
   f.catchError((_) => null);
+}
+
+/// Memverifikasi kandidat URL hasil penyegaran aman menggantikan aliran utama
+/// di tengah trek (`reqStart > 0`) tanpa mencampur byte dari dua kontainer/encoding.
+bool isCompatiblePrimaryRefresh(
+  StreamInfo current,
+  StreamInfo candidate, {
+  int? knownTotal,
+}) {
+  if (candidate.url.isEmpty || candidate.url == current.url) return false;
+  if (current.itag != null && candidate.itag != null) {
+    if (candidate.itag != current.itag) return false;
+  } else {
+    if (candidate.mimeType.toLowerCase() != current.mimeType.toLowerCase()) {
+      return false;
+    }
+    if (current.contentLength != null &&
+        candidate.contentLength != null &&
+        candidate.contentLength != current.contentLength) {
+      return false;
+    }
+  }
+  if (knownTotal != null &&
+      candidate.contentLength != null &&
+      candidate.contentLength != knownTotal) {
+    return false;
+  }
+  return true;
 }

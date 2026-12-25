@@ -483,7 +483,12 @@ void main() {
       );
       expect(xfPrev, contains('final gen = ++_playGen;'));
       expect(xfPrev, contains('_xfCancelPreload();'));
-      expect(xfPrev, contains('_xfPlayCurrent(target, gen: gen)'));
+      // Issue #17: _xfSkipPrevious meneruskan allowAutoplay (serasi _xfSkipNextCore)
+      // agar PauseCause.user / system tetap dihormati saat mundur lewat riwayat.
+      expect(
+        xfPrev,
+        contains('_xfPlayCurrent(target, gen: gen, autoplay: allowAutoplay)'),
+      );
     });
 
     test(

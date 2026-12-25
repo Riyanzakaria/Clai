@@ -50,7 +50,7 @@ sebab aslinya di Diagnosis.
 errorCode + type (TODO di atas selesai), hapus folder ini +
 `dependency_overrides` dan naikkan versi di `pubspec.yaml` seperti
 biasa; uji regresi yang relevan: `test/error_describe_test.dart` dan
-tes paket 8098.
+tes regresi.
 
 ## Tambalan 2 — Sebarkan galat aliran di `_proxyHandlerForSource`
 
@@ -65,3 +65,23 @@ selesai normal.
 **Perubahan:** `onError` melengkapi `completer` dengan galat (`cancelOnError:
 true`), dan blok `try/catch` meneruskan galat ke `request.response.addError`
 lalu menutup respons dengan aman.
+
+## Tambalan 3 — Teruskan `seek` saat `ProcessingState.loading`
+
+**Berkas:** `lib/just_audio.dart` (`AudioPlayer.seek`) dan `android/src/main/java/com/ryanheise/just_audio/AudioPlayer.java` (`AudioPlayer.seek`).
+
+**Masalah:** `seek(position, index: index)` sebelumnya langsung `return` saat `processingState == ProcessingState.loading`, dan memanggil `_pluginLoadRequest?.resetInitialSeekValues()`. Ketika pengguna menekan Prev tepat sesudah Next di mode gapless (sementara anak baru masih menyiapkan) atau menggeser bilah seek saat muat berlangsung, `seekToPrevious()` / `seek()` terbuang diam-diam tanpa galat.
+
+**Perubahan:** Pada `ProcessingState.loading`, `_pluginLoadRequest` memperbarui `initialIndex`/`initialPosition` bila muat platform belum berjalan, `prevPlaybackEvent` ikut menyinkronkan `currentIndex`, dan perintah tetap diteruskan ke platform bila aktif (`player.seekTo(windowIndex, position)` di `AudioPlayer.java`, mempertahankan `ProcessingState.idle` tetap no-op).
+
+## Tambalan 4 — Mode jaga jaringan ExoPlayer (`C.WAKE_MODE_NETWORK`)
+
+**Berkas:** `android/src/main/java/com/ryanheise/just_audio/AudioPlayer.java` (`ensurePlayerInitialized`).
+
+**Perubahan:** Menyetel `builder.setWakeMode(C.WAKE_MODE_NETWORK)` agar ExoPlayer memegang `PowerManager.WakeLock` + `WifiManager.WifiLock` selama memutar/memuat di latar saat layar mati (`android.permission.WAKE_LOCK` sudah dideklarasikan di `AndroidManifest.xml`).
+
+## Tambalan 5 — Batas waktu sambung & baca eksplisit (`DefaultHttpDataSource.Factory`)
+
+**Berkas:** `android/src/main/java/com/ryanheise/just_audio/AudioPlayer.java` (`buildDataSourceFactory`).
+
+**Perubahan:** Menyetel `setConnectTimeoutMs(10_000)` dan `setReadTimeoutMs(15_000)` pada `DefaultHttpDataSource.Factory` agar soket HTTP langsung yang macet pada jaringan terdegradasi putus deterministik alih-alih menggantung lama di latar.

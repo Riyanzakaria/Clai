@@ -660,7 +660,12 @@ double? _looseDouble(Object? v) {
 /// Pilih format audio terbaik dari respons player InnerTube (murni — diuji dengan fixture).
 /// Hanya format dengan URL langsung yang dipilih; format signatureCipher dilewati di F1
 /// (Blueprint 5.4) karena klien ANDROID/IOS terbukti mengembalikan URL langsung (probe v4).
-StreamInfo? pickStreamFormat(Map<String, dynamic> playerRes, StreamQuality quality) {
+StreamInfo? pickStreamFormat(
+  Map<String, dynamic> playerRes,
+  StreamQuality quality, {
+  String? userAgent,
+  int? preferredItag,
+}) {
   final status = asMap(playerRes['playabilityStatus'])?['status'] as String?;
   if (status != null && status != 'OK') return null;
   final sd = asMap(playerRes['streamingData']);
@@ -680,9 +685,20 @@ StreamInfo? pickStreamFormat(Map<String, dynamic> playerRes, StreamQuality quali
   // memilih yang TERTINGGI — persis kebalikan maksud plafon (dan menguras
   // data pengguna mode Rendah). Kini: tertinggi yang masih ≤ plafon bila
   // ada; selain itu terendah yang tersedia.
-  Map<String, dynamic> chosen = audio.first;
-  for (final f in audio) {
-    if (((f['bitrate'] as num?) ?? 0) <= quality.maxBitrate) chosen = f;
+  Map<String, dynamic>? preferred;
+  if (preferredItag != null) {
+    for (final f in audio) {
+      if (_looseInt(f['itag']) == preferredItag) {
+        preferred = f;
+        break;
+      }
+    }
+  }
+  Map<String, dynamic> chosen = preferred ?? audio.first;
+  if (preferred == null) {
+    for (final f in audio) {
+      if (((f['bitrate'] as num?) ?? 0) <= quality.maxBitrate) chosen = f;
+    }
   }
   final fullMime = (chosen['mimeType'] as String?) ?? 'audio/mp4';
   final loud = loudnessFromPlayerResponse(playerRes);
@@ -691,6 +707,7 @@ StreamInfo? pickStreamFormat(Map<String, dynamic> playerRes, StreamQuality quali
     mimeType: fullMime.split(';').first,
     bitrate: (chosen['bitrate'] as num?)?.toInt(),
     expiresAt: DateTime.now().add(Duration(seconds: _expiresSeconds(sd) - 300)),
+    userAgent: userAgent,
     itag: _looseInt(chosen['itag']),
     codec: codecFromMime(fullMime),
     sampleRate: _looseInt(chosen['audioSampleRate']),
